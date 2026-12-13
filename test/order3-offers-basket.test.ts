@@ -281,6 +281,25 @@ test("Order 3: edit-request, alternate-session & subset offers, offer replacemen
       (await p.read("SELECT allocated FROM app.sessions WHERE id=$1", [s1Id]))[0].allocated,
       0,
     );
+    // 8. GET /v1/bookings?scope=partner&sort=due places actionable bookings sorted by earliest deadline before terminal bookings
+    const req3 = await call("parent", "/v1/bookings", {
+      sessionId: s1Id,
+      activityVersion: 1,
+      childIds: [c2.id],
+      policyAccepted: true,
+    });
+    assert.equal(req3.status, 201);
+    const sortedRes = await fetch(
+      `http://127.0.0.1:${port}/v1/bookings?scope=partner&sort=due`,
+      { headers: { authorization: "Bearer provider" } },
+    );
+    assert.equal(sortedRes.status, 200);
+    const sortedData = await sortedRes.json();
+    assert.equal(sortedData.items.length, 3);
+    assert.equal(sortedData.items[0].id, req3.data.id);
+    assert.equal(sortedData.items[0].state, "REQUESTED");
+    assert.ok(["EXPIRED", "CONFIRMED"].includes(sortedData.items[1].state));
+    assert.ok(["EXPIRED", "CONFIRMED"].includes(sortedData.items[2].state));
   } finally {
     server.close();
     await pg.close();

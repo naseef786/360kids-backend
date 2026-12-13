@@ -44,7 +44,7 @@ test("migrations are repeatable, checksummed and keep browser roles outside the 
           "SELECT count(*)::int AS total FROM app.schema_migrations",
         )
       ).rows[0].total,
-      15,
+      17,
     );
   } finally {
     await pg.close();

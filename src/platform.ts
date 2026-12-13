@@ -170,7 +170,7 @@ export class Platform {
     const n = params.length;
     const row = (
       await this.read(
-        `WITH filtered AS NOT MATERIALIZED (${sql}) SELECT
+        `WITH filtered AS MATERIALIZED (${sql}) SELECT
       (SELECT count(*)::int FROM filtered) AS total,
       COALESCE((SELECT json_agg(t) FROM (SELECT * FROM filtered LIMIT $${n + 1} OFFSET $${n + 2}) t),'[]') AS items`,
         [...params, paging.pageSize, (paging.page - 1) * paging.pageSize],
@@ -195,8 +195,17 @@ export class Platform {
       status?: string;
       owned?: boolean;
       state?: string;
+      sort?: "recent" | "due";
     } = {},
   ) {
+    if (resource === "activity-reviews") {
+      await this.activity(filters.activityId!);
+      return this.page(
+        "SELECT id,rating,comment,created_at FROM app.reviews WHERE activity_id=$1 AND status='approved' ORDER BY created_at DESC,id",
+        [filters.activityId],
+        paging,
+      );
+    }
     if (resource === "sessions") {
       await this.activity(filters.activityId!);
       return this.page(
@@ -227,16 +236,29 @@ export class Platform {
         [a.id],
         paging,
       );
-    if (resource === "bookings")
+    if (resource === "bookings") {
+      const orderBy =
+        filters.sort === "due"
+          ? `CASE WHEN b.state IN ('REQUESTED','OFFER_PENDING','PAYMENT_DUE','PAYMENT_CHECKING') THEN 0 ELSE 1 END ASC,
+             CASE b.state
+               WHEN 'REQUESTED' THEN b.response_due_at
+               WHEN 'OFFER_PENDING' THEN (b.offer->>'expiresAt')::timestamptz
+               WHEN 'PAYMENT_DUE' THEN b.payment_due_at
+               WHEN 'PAYMENT_CHECKING' THEN b.review_due_at
+               ELSE NULL
+             END ASC NULLS LAST,
+             b.created_at DESC, b.id`
+          : `b.created_at DESC,b.id`;
       return this.page(
         `SELECT ${bookingFields} FROM app.bookings b JOIN app.sessions s ON s.id=b.session_id
           JOIN app.activities act ON act.id=s.activity_id WHERE ${bookingScope}
       AND ($3='all' OR ($3='parent' AND b.parent_id=$1) OR ($3='partner' AND EXISTS(SELECT 1 FROM app.sessions s JOIN app.activities a ON a.id=s.activity_id WHERE s.id=b.session_id AND app.provider_capability($1,b.provider_id,a.branch_id,'bookings.read',b.id))))
       AND ($4::text IS NULL OR b.state=$4)
-      ORDER BY b.created_at DESC,b.id`,
+      ORDER BY ${orderBy}`,
         [a.id, a.role, filters.scope ?? "all", filters.state ?? null],
         paging,
       );
+    }
     if (resource === "providers")
       return this.page(
         `SELECT p.* FROM app.providers p WHERE (p.owner_id=$1 OR $2='admin' OR app.has_capability($1,'content.manage') OR
@@ -273,9 +295,9 @@ export class Platform {
         paging,
       );
     }
-    if (resource === "refunds" || resource === "subscriptions" || resource === "payment-exceptions") {
+    if (resource === "refunds" || resource === "subscriptions" || resource === "payment-exceptions" || resource === "settlements") {
       await this.require(a, "payments.read");
-    } else if (resource === "corrections") {
+    } else if (resource === "corrections" || resource === "reviews") {
       await this.require(a, "content.manage");
     } else {
       this.admin(a);
@@ -285,10 +307,12 @@ export class Platform {
     const adminLists: Record<string, string> = {
       audit: "SELECT * FROM app.audit ORDER BY created_at DESC,id",
       refunds: "SELECT * FROM app.refunds ORDER BY status,id",
-      "payment-exceptions": `SELECT e.id,e.booking_id,e.reason,e.status,e.created_at,
+      settlements: "SELECT * FROM app.settlement_batches ORDER BY batch_date DESC,created_at DESC,id",
+      "payment-exceptions": `SELECT e.id,e.booking_id,e.reason,e.status,e.resolution_outcome,
+        e.resolution_reference,e.resolution_notes,e.resolved_at,e.created_at,
         p.reference,p.amount_fils,p.status AS payment_status,b.state AS booking_state
         FROM app.payment_exceptions e JOIN app.payments p ON p.id=e.payment_id
-        JOIN app.bookings b ON b.id=e.booking_id ORDER BY e.created_at DESC,e.id`,
+        JOIN app.bookings b ON b.id=e.booking_id ORDER BY CASE WHEN e.status='open' THEN 0 ELSE 1 END,e.created_at DESC,e.id`,
       contacts:
         "SELECT id,name,right(phone,4) AS phone_suffix,marketing,suppressed FROM app.contacts ORDER BY created_at DESC,id",
       campaigns: "SELECT * FROM app.campaigns ORDER BY created_at DESC,id",
@@ -296,6 +320,9 @@ export class Platform {
         "SELECT s.*,p.name FROM app.subscriptions s JOIN app.providers p ON p.id=s.provider_id ORDER BY s.expires_at,s.provider_id",
       corrections:
         "SELECT c.*,a.title,p.name AS provider_name FROM app.corrections c JOIN app.activities a ON a.id=c.activity_id JOIN app.providers p ON p.id=c.provider_id ORDER BY c.id",
+      reviews:
+        `SELECT r.id,r.booking_id,r.activity_id,a.title AS activity_title,r.rating,r.comment,r.status,r.moderation_reason,r.created_at
+         FROM app.reviews r JOIN app.activities a ON a.id=r.activity_id ORDER BY CASE WHEN r.status='pending' THEN 0 ELSE 1 END,r.created_at DESC,r.id`,
     };
     if (!adminLists[resource]) fail(404, "List not found.");
     return this.page(adminLists[resource], [], paging);
@@ -1482,6 +1509,102 @@ export class Platform {
       );
       await this.audit(c, a, id, "campaign.drafted");
       return { id, status: "draft" };
+    });
+  }
+  async resolvePaymentException(
+    a: Actor,
+    id: string,
+    b: {
+      outcome: "refund_required" | "matched_other" | "no_funds_received";
+      reference?: string;
+      notes: string;
+    },
+  ) {
+    return transaction(this.db, async (c) => {
+      await requireCapability(c, a.id, "payments.verify");
+      requireStepUp(a);
+      const ex = (
+        await c.query("SELECT * FROM app.payment_exceptions WHERE id=$1 FOR UPDATE", [id])
+      ).rows[0];
+      if (!ex || ex.status !== "open")
+        fail(409, "Payment exception is missing or already resolved.");
+      const payment = (
+        await c.query("SELECT * FROM app.payments WHERE id=$1", [ex.payment_id])
+      ).rows[0];
+      if (b.outcome === "refund_required" && payment) {
+        await c.query(
+          "INSERT INTO app.refunds(id,booking_id,amount_fils) VALUES($1,$2,$3) ON CONFLICT(booking_id) DO NOTHING",
+          [uid(), ex.booking_id, payment.amount_fils],
+        );
+      }
+      await c.query(
+        `UPDATE app.payment_exceptions
+         SET status='resolved',resolution_outcome=$2,resolution_reference=$3,resolution_notes=$4,resolved_by=$5,resolved_at=now()
+         WHERE id=$1`,
+        [id, b.outcome, b.reference ?? null, b.notes, a.id],
+      );
+      await this.audit(c, a, id, "payment_exception.resolved", {
+        bookingId: ex.booking_id,
+        outcome: b.outcome,
+        reference: b.reference,
+        capability: "payments.verify",
+      });
+      return { id, status: "resolved", outcome: b.outcome };
+    });
+  }
+  async submitReview(
+    a: Actor,
+    bookingId: string,
+    b: { rating: number; comment: string },
+  ) {
+    return transaction(this.db, async (c) => {
+      const booking = (
+        await c.query(
+          `SELECT b.id,b.parent_id,b.state,s.activity_id
+           FROM app.bookings b JOIN app.sessions s ON s.id=b.session_id
+           WHERE b.id=$1`,
+          [bookingId],
+        )
+      ).rows[0];
+      if (!booking || booking.parent_id !== a.id)
+        fail(404, "Booking not found.");
+      if (booking.state !== "CONFIRMED")
+        fail(409, "Only confirmed bookings can be reviewed.");
+      const id = uid();
+      await c.query(
+        `INSERT INTO app.reviews(id,booking_id,activity_id,parent_id,rating,comment)
+         VALUES($1,$2,$3,$4,$5,$6)`,
+        [id, bookingId, booking.activity_id, a.id, b.rating, b.comment],
+      );
+      await this.audit(c, a, id, "review.submitted", {
+        bookingId,
+        activityId: booking.activity_id,
+      });
+      return { id, status: "pending" };
+    });
+  }
+  async moderateReview(
+    a: Actor,
+    id: string,
+    b: { status: "approved" | "rejected"; reason: string },
+  ) {
+    return transaction(this.db, async (c) => {
+      await requireCapability(c, a.id, "content.manage");
+      const updated = (
+        await c.query(
+          `UPDATE app.reviews
+           SET status=$2,moderated_by=$3,moderated_at=now(),moderation_reason=$4
+           WHERE id=$1 AND status='pending' RETURNING id,activity_id`,
+          [id, b.status, a.id, b.reason],
+        )
+      ).rows[0];
+      if (!updated) fail(409, "Review is missing or already moderated.");
+      await this.audit(c, a, id, "review.moderated", {
+        status: b.status,
+        reason: b.reason,
+        capability: "content.manage",
+      });
+      return { id, status: b.status };
     });
   }
   async completeRefund(a: Actor, id: string, reference: string) {

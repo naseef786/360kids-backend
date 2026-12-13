@@ -1,6 +1,7 @@
 import { Router, type RequestHandler } from "express";
 import { z } from "zod";
 import { Platform, fail, type Actor } from "./platform.js";
+import { FinanceService } from "./finance.js";
 import { paginationSchema } from "./pagination.js";
 import { dubaiDate } from "./eligibility.js";
 import { NotificationService } from "./notifications.js";
@@ -77,6 +78,7 @@ export const authenticate: Authenticator = async (token) => {
   }
 };
 export function routes(p: Platform, auth: Authenticator = authenticate, checkout = new StripeCheckout(p.db)) {
+  const finance = new FinanceService(p.db);
   const r = Router();
   // Catalogue responses may include the signed-in family's saved state.
   r.use((_q,s,next) => { s.setHeader("Cache-Control","private, no-store"); next(); });
@@ -126,6 +128,16 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     s.json(
       await p.list(
         "sessions",
+        { id: "", role: "public" },
+        paginationSchema.strict().parse(q.query),
+        { activityId: uuid.parse(q.params.id) },
+      ),
+    ),
+  );
+  r.get("/activities/:id/reviews", async (q, s) =>
+    s.json(
+      await p.list(
+        "activity-reviews",
         { id: "", role: "public" },
         paginationSchema.strict().parse(q.query),
         { activityId: uuid.parse(q.params.id) },
@@ -292,6 +304,7 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     const query = paginationSchema
       .extend({
         scope: z.enum(["all", "parent", "partner"]).default("all"),
+        sort: z.enum(["recent", "due"]).default("recent"),
         state: z
           .enum([
             "REQUESTED",
@@ -506,12 +519,109 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
       .parse(q.body);
     s.status(201).json(await p.createActivity(actor(s), b));
   });
+  r.post("/bookings/:id/review", async (q, s) => {
+    const b = z
+      .object({
+        rating: z.number().int().min(1).max(5),
+        comment: z.string().trim().min(5).max(1000),
+      })
+      .strict()
+      .parse(q.body);
+    s.status(201).json(await p.submitReview(actor(s), uuid.parse(q.params.id), b));
+  });
+  r.post("/admin/payment-exceptions/:id/resolve", async (q, s) => {
+    const b = z
+      .object({
+        outcome: z.enum(["refund_required", "matched_other", "no_funds_received"]),
+        reference: z.string().trim().min(2).max(200).optional(),
+        notes: z.string().trim().min(3).max(1000),
+      })
+      .strict()
+      .parse(q.body);
+    s.json(await p.resolvePaymentException(actor(s), uuid.parse(q.params.id), b));
+  });
+  r.post("/admin/reviews/:id/moderate", async (q, s) => {
+    const b = z
+      .object({
+        status: z.enum(["approved", "rejected"]),
+        reason: z.string().trim().min(3).max(1000),
+      })
+      .strict()
+      .parse(q.body);
+    s.json(await p.moderateReview(actor(s), uuid.parse(q.params.id), b));
+  });
   r.post("/admin/refunds/:id/complete", async (q, s) => {
     const b = z
       .object({ reference: z.string().trim().min(5).max(500) })
       .parse(q.body);
     s.json(
       await p.completeRefund(actor(s), uuid.parse(q.params.id), b.reference),
+    );
+  });
+  r.put("/admin/providers/:id/terms", async (q, s) => {
+    const b = z
+      .object({
+        commissionBps: z.number().int().min(0).max(10000),
+        taxBps: z.number().int().min(0).max(10000),
+      })
+      .strict()
+      .parse(q.body);
+    s.json(await finance.setProviderTerms(actor(s), uuid.parse(q.params.id), b));
+  });
+  r.post("/admin/settlements/prepare", async (q, s) => {
+    const b = z
+      .object({ batchDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
+      .strict()
+      .parse(q.body);
+    s.status(201).json(await finance.prepareSettlementBatch(actor(s), b.batchDate));
+  });
+  r.post("/admin/settlements/:id/execute", async (q, s) => {
+    const b = z
+      .object({ executionReference: z.string().trim().min(3).max(200) })
+      .strict()
+      .parse(q.body);
+    s.json(
+      await finance.executeSettlementBatch(
+        actor(s),
+        uuid.parse(q.params.id),
+        b.executionReference,
+      ),
+    );
+  });
+  r.put("/admin/subscription-plans", async (q, s) => {
+    const b = z
+      .object({
+        code: z.enum(["discover", "spotlight", "signature"]),
+        name: z.string().trim().min(1).max(120),
+        annualPriceFils: z.number().int().positive().optional(),
+        taxBps: z.number().int().min(0).max(10000).optional(),
+        promotionSlots: z.number().int().min(0).optional(),
+        published: z.boolean().optional(),
+      })
+      .strict()
+      .parse(q.body);
+    s.json(await finance.upsertSubscriptionPlan(actor(s), b));
+  });
+  r.post("/admin/subscription-invoices", async (q, s) => {
+    const b = z
+      .object({ providerId: uuid, planId: uuid })
+      .strict()
+      .parse(q.body);
+    s.status(201).json(
+      await finance.issueSubscriptionInvoice(actor(s), b.providerId, b.planId),
+    );
+  });
+  r.post("/admin/subscription-invoices/:id/verify", async (q, s) => {
+    const b = z
+      .object({ reference: z.string().trim().min(3).max(200) })
+      .strict()
+      .parse(q.body);
+    s.json(
+      await finance.verifySubscriptionInvoice(
+        actor(s),
+        uuid.parse(q.params.id),
+        b.reference,
+      ),
     );
   });
   r.post("/activities/:id/corrections", async (q, s) => {
@@ -530,10 +640,12 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
       .enum([
         "audit",
         "refunds",
+        "settlements",
         "payment-exceptions",
         "contacts",
         "campaigns",
         "subscriptions",
+        "reviews",
         "corrections",
       ])
       .parse(q.params.resource);
