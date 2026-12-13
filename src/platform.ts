@@ -218,6 +218,7 @@ export class Platform {
       return this.page(
         `SELECT a.*,p.name AS provider_name,EXISTS(SELECT 1 FROM app.saved_activities saved WHERE saved.activity_id=a.id AND saved.user_id=$5::uuid) AS is_saved FROM app.activities a JOIN app.providers p ON p.id=a.provider_id
       WHERE a.published AND p.status='approved'
+      AND NOT EXISTS(SELECT 1 FROM app.subscriptions sub WHERE sub.provider_id=p.id AND sub.expires_at<=now())
       AND ($1::text IS NULL OR strpos(lower(a.title||' '||a.description||' '||a.category||' '||a.area),lower($1))>0)
       AND ($2::text IS NULL OR lower(a.category)=lower($2)) AND ($3::text IS NULL OR lower(a.area)=lower($3))
       AND ($4::int IS NULL OR $4 BETWEEN a.min_age AND a.max_age) ORDER BY a.title,a.id`,
@@ -295,7 +296,7 @@ export class Platform {
         paging,
       );
     }
-    if (resource === "refunds" || resource === "subscriptions" || resource === "payment-exceptions" || resource === "settlements") {
+    if (resource === "refunds" || resource === "subscriptions" || resource === "subscription-plans" || resource === "subscription-invoices" || resource === "payment-exceptions" || resource === "settlements") {
       await this.require(a, "payments.read");
     } else if (resource === "corrections" || resource === "reviews") {
       await this.require(a, "content.manage");
@@ -318,6 +319,12 @@ export class Platform {
       campaigns: "SELECT * FROM app.campaigns ORDER BY created_at DESC,id",
       subscriptions:
         "SELECT s.*,p.name FROM app.subscriptions s JOIN app.providers p ON p.id=s.provider_id ORDER BY s.expires_at,s.provider_id",
+      "subscription-plans":
+        "SELECT * FROM app.subscription_plans ORDER BY code,created_at DESC",
+      "subscription-invoices":
+        `SELECT i.*,p.name AS provider_name,pl.code AS plan_code,pl.name AS plan_name
+         FROM app.subscription_invoices i JOIN app.providers p ON p.id=i.provider_id JOIN app.subscription_plans pl ON pl.id=i.plan_id
+         ORDER BY CASE WHEN i.status='pending' THEN 0 ELSE 1 END,i.due_at,i.id`,
       corrections:
         "SELECT c.*,a.title,p.name AS provider_name FROM app.corrections c JOIN app.activities a ON a.id=c.activity_id JOIN app.providers p ON p.id=c.provider_id ORDER BY c.id",
       reviews:
@@ -742,12 +749,16 @@ export class Platform {
     return this.command(a, key, { op: "request", ...b }, async (c) => {
       const s = (
         await c.query(
-          `SELECT s.*,a.version AS listing_version,a.title,a.price_fils,a.policy,a.provider_id,a.min_age,a.max_age,p.name AS provider_name FROM app.sessions s JOIN app.activities a ON a.id=s.activity_id JOIN app.providers p ON p.id=a.provider_id WHERE s.id=$1 AND a.published AND p.status='approved' FOR SHARE OF a,p`,
+          `SELECT s.*,a.version AS listing_version,a.title,a.price_fils,a.policy,a.provider_id,a.min_age,a.max_age,p.name AS provider_name,
+            EXISTS(SELECT 1 FROM app.subscriptions sub WHERE sub.provider_id=p.id AND sub.expires_at<=now()) AS subscription_expired
+           FROM app.sessions s JOIN app.activities a ON a.id=s.activity_id JOIN app.providers p ON p.id=a.provider_id WHERE s.id=$1 AND a.published AND p.status='approved' FOR SHARE OF a,p`,
           [b.sessionId],
         )
       ).rows[0];
       if (!s || new Date(s.cutoff_at) <= new Date())
         fail(409, "This session is no longer accepting requests.");
+      if (s.subscription_expired)
+        fail(409, "This provider's subscription has expired.");
       if (b.activityVersion !== s.listing_version)
         fail(409, "The activity price or terms changed. Review the current listing.");
       const kids = await this.validateEligibleChildren(c, a.id, b.childIds, s);

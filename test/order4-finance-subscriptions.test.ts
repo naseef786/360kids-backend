@@ -194,6 +194,23 @@ test("Order 4 HTTP: provider terms, weekly settlement batch, and annual subscrip
       reference: "SUB-PAY-2",
     });
     assert.ok(new Date(paid2.data.expiresAt).getTime() > firstExpiry);
+
+    // 3. D10 expiry enforcement: expired subscription hides public listings and blocks new bookings, while preserving existing bookings
+    await p.read(
+      "UPDATE app.subscriptions SET expires_at = now() - interval '1 minute' WHERE provider_id=$1",
+      [provider.id],
+    );
+    const pubExpired = await fetch(`http://127.0.0.1:${port}/v1/activities`);
+    assert.equal((await pubExpired.json()).total, 0);
+    const blockedBooking = await call("parent", "POST", "/v1/bookings", {
+      sessionId: sId,
+      activityVersion: 1,
+      childIds: [child.id],
+      policyAccepted: true,
+    });
+    assert.equal(blockedBooking.status, 409);
+    const existingRead = await call("parent", "GET", `/v1/bookings/${b1.data.id}`);
+    assert.equal(existingRead.status, 200);
   } finally {
     server.close();
     await pg.close();

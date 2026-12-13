@@ -645,6 +645,8 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
         "contacts",
         "campaigns",
         "subscriptions",
+        "subscription-plans",
+        "subscription-invoices",
         "reviews",
         "corrections",
       ])
