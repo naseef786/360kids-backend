@@ -19,30 +19,49 @@ export interface CatalogFilters {
   offset?: number;
 }
 const bookingScope = `($2::text <> 'public' AND app.can_access_booking($1,b.id))`;
+const participantAlias = (child: string) =>
+  `overlay(overlay(md5(b.id::text||':'||${child}) placing '4' from 13) placing '8' from 17)::uuid`;
 const projectedChildren = `CASE WHEN b.parent_id=$1 THEN b.snapshot->'children'
   WHEN app.provider_capability($1,b.provider_id,act.branch_id,'bookings.read',b.id) THEN
     (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+      'id',${participantAlias("child.id::text")},
       'firstName',CASE WHEN b.state='CONFIRMED' THEN child.first_name ELSE 'Participant '||child.n END,
       'surname',CASE WHEN b.state='CONFIRMED' THEN child.surname ELSE NULL END,
       'age',CASE WHEN child.birth_date IS NOT NULL THEN
-        EXTRACT(YEAR FROM age((s.starts_at AT TIME ZONE 'Asia/Dubai')::date,child.birth_date))::int
+        EXTRACT(YEAR FROM age((COALESCE((b.offer->>'startsAt')::timestamptz,s.starts_at) AT TIME ZONE 'Asia/Dubai')::date,child.birth_date))::int
         ELSE NULL END,'eligible',true) ORDER BY child.n),'[]'::jsonb)
       FROM (SELECT x.*,row_number() OVER(ORDER BY x.id) AS n FROM app.participants j
-        JOIN app.children x ON x.id=j.child_id WHERE j.booking_id=b.id) child)
+        JOIN app.children x ON x.id=j.child_id WHERE j.booking_id=b.id
+          AND (j.active OR b.state IN ('REQUESTED','OFFER_PENDING'))) child)
   ELSE '[]'::jsonb END`;
+// Provider selectors use booking-scoped aliases, never reusable child-profile IDs.
+const projectedOffer = `CASE WHEN b.parent_id=$1 OR b.offer IS NULL THEN b.offer
+  ELSE (b.offer - 'childIds' - 'allocations') || jsonb_build_object(
+    'childIds',COALESCE((SELECT jsonb_agg(${participantAlias("value")})
+      FROM jsonb_array_elements_text(b.offer->'childIds')),'[]'::jsonb),
+    'allocations',COALESCE((SELECT jsonb_object_agg(${participantAlias("key")},value)
+      FROM jsonb_each(b.offer->'allocations')),'{}'::jsonb)) END`;
 const bookingFields = `b.id,CASE WHEN b.parent_id=$1 THEN b.parent_id ELSE NULL END AS parent_id,
-  b.provider_id,b.session_id,b.state,b.version,b.quantity,b.amount_fils,b.offer,
+  b.provider_id,b.session_id,act.id AS activity_id,b.state,b.version,b.quantity,b.amount_fils,${projectedOffer} AS offer,
   b.response_due_at,b.payment_due_at,b.review_due_at,b.payment_started_at,b.held,b.created_at,
   jsonb_set(b.snapshot,'{children}',${projectedChildren}) AS snapshot`;
 export function fail(status: number, message: string): never {
   throw Object.assign(new Error(message), { status });
 }
 const uid = () => randomUUID();
+function allocateFils(totalFils: number, childIds: string[]): Record<string, number> {
+  const n = childIds.length;
+  const base = Math.floor(totalFils / n);
+  const rem = totalFils % n;
+  const out: Record<string, number> = {};
+  for (let i = 0; i < n; i++) out[childIds[i]] = base + (i < rem ? 1 : 0);
+  return out;
+}
 export class Platform {
   constructor(
     readonly db: Database,
     readonly financeEnabled = false,
-  ) {}
+  ) { }
   async ready() {
     try {
       return await migrationsReady(this.db);
@@ -51,17 +70,17 @@ export class Platform {
     }
   }
   async support(a: Actor, paging: Pagination, status?: string) {
-    return this.page("SELECT * FROM app.support WHERE (app.has_capability($1,'support.manage') OR owner_id=$1) AND ($2::text IS NULL OR status=$2) ORDER BY created_at DESC,id", [a.id,status ?? null], paging);
+    return this.page("SELECT * FROM app.support WHERE (app.has_capability($1,'support.manage') OR owner_id=$1) AND ($2::text IS NULL OR status=$2) ORDER BY created_at DESC,id", [a.id, status ?? null], paging);
   }
   async createSupport(a: Actor, topic: string, message: string) {
     return transaction(this.db, async c => {
       const id = uid();
-      await c.query("INSERT INTO app.support(id,owner_id,topic,message) VALUES($1,$2,$3,$4)", [id,a.id,topic,message]);
-      await this.audit(c,a,id,"support.created");
+      await c.query("INSERT INTO app.support(id,owner_id,topic,message) VALUES($1,$2,$3,$4)", [id, a.id, topic, message]);
+      await this.audit(c, a, id, "support.created");
       return { id };
     });
   }
-  async createContact(input: {name:string;email:string;topic:string;message:string}, key: string) {
+  async createContact(input: { name: string; email: string; topic: string; message: string }, key: string) {
     const bodyHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
     return transaction(this.db, async c => {
       const id = uid();
@@ -70,58 +89,58 @@ export class Platform {
          VALUES($1,$2,$3,$4,$5,$6,$7,'pending',now())
          ON CONFLICT(request_key) DO UPDATE SET request_key=EXCLUDED.request_key
          RETURNING id,body_hash`,
-        [id,key,bodyHash,input.name,input.email,input.topic,input.message],
+        [id, key, bodyHash, input.name, input.email, input.topic, input.message],
       );
-      if(result.rows[0].body_hash !== bodyHash) fail(409,"This request key was already used for another message.");
+      if (result.rows[0].body_hash !== bodyHash) fail(409, "This request key was already used for another message.");
       await c.query(`INSERT INTO app.contact_acknowledgments(contact_id) VALUES($1)
-        ON CONFLICT(contact_id) DO NOTHING`,[result.rows[0].id]);
-      return {id:result.rows[0].id};
+        ON CONFLICT(contact_id) DO NOTHING`, [result.rows[0].id]);
+      return { id: result.rows[0].id };
     });
   }
   async contactSubmissions(a: Actor, paging: Pagination, status?: string) {
-    await this.require(a,"support.manage");
+    await this.require(a, "support.manage");
     return this.page(
       `SELECT c.id,c.name,c.email,c.topic,c.message,c.status,c.email_status,c.email_attempts,
         c.email_accepted_at,c.created_at,a.status AS ack_status,a.attempts AS ack_attempts,a.accepted_at AS ack_accepted_at
        FROM app.contact_submissions c LEFT JOIN app.contact_acknowledgments a ON a.contact_id=c.id
        WHERE app.has_capability($1,'support.manage') AND ($2::text IS NULL OR c.status=$2)
        ORDER BY c.created_at DESC,c.id`,
-      [a.id,status ?? null],paging,
+      [a.id, status ?? null], paging,
     );
   }
-  async updateContact(a: Actor,id:string,status:string) {
+  async updateContact(a: Actor, id: string, status: string) {
     return transaction(this.db, async c => {
-      await requireCapability(c,a.id,"support.manage");
-      const result=await c.query(
+      await requireCapability(c, a.id, "support.manage");
+      const result = await c.query(
         "UPDATE app.contact_submissions SET status=$2,updated_at=now() WHERE id=$1 RETURNING id",
-        [id,status],
+        [id, status],
       );
-      if(!result.rows.length) fail(404,"Contact message not found.");
-      await this.audit(c,a,id,"contact.updated",{status});
-      return {id};
+      if (!result.rows.length) fail(404, "Contact message not found.");
+      await this.audit(c, a, id, "contact.updated", { status });
+      return { id };
     });
   }
   async replySupport(a: Actor, id: string, status: string, reply: string) {
     return transaction(this.db, async c => {
-      await requireCapability(c,a.id,"support.manage");
-      const result = await c.query("UPDATE app.support SET status=$2,reply=$3,updated_at=now() WHERE id=$1 RETURNING id", [id,status,reply]);
-      if(!result.rows.length) fail(404,"Support request not found.");
-      await this.audit(c,a,id,"support.updated");
+      await requireCapability(c, a.id, "support.manage");
+      const result = await c.query("UPDATE app.support SET status=$2,reply=$3,updated_at=now() WHERE id=$1 RETURNING id", [id, status, reply]);
+      if (!result.rows.length) fail(404, "Support request not found.");
+      await this.audit(c, a, id, "support.updated");
       return { id };
     });
   }
   async content(slug: string, a?: Actor) {
-    const rows = await this.read("SELECT * FROM app.content WHERE slug=$1 AND (app.has_capability($2,'content.manage') OR published)", [slug,a?.id ?? null]);
+    const rows = await this.read("SELECT * FROM app.content WHERE slug=$1 AND (app.has_capability($2,'content.manage') OR published)", [slug, a?.id ?? null]);
     return rows[0] ?? null;
   }
-  async saveContent(a: Actor, slug: string, body: {title:string;body:string;published:boolean;version:number}) {
+  async saveContent(a: Actor, slug: string, body: { title: string; body: string; published: boolean; version: number }) {
     return transaction(this.db, async c => {
-      await requireCapability(c,a.id,"content.manage");
+      await requireCapability(c, a.id, "content.manage");
       const result = await c.query(`INSERT INTO app.content(slug,title,body,published) SELECT $1,$2,$3,$4 WHERE $5=0
-        ON CONFLICT(slug) DO NOTHING RETURNING *`, [slug,body.title,body.body,body.published,body.version]);
-      const rows = body.version === 0 ? result.rows : (await c.query("UPDATE app.content SET title=$2,body=$3,published=$4,version=version+1,updated_at=now() WHERE slug=$1 AND version=$5 RETURNING *", [slug,body.title,body.body,body.published,body.version])).rows;
-      if(!rows.length) fail(409,"This page changed. Reload before editing again.");
-      await this.audit(c,a,a.id,"content.updated",{slug});
+        ON CONFLICT(slug) DO NOTHING RETURNING *`, [slug, body.title, body.body, body.published, body.version]);
+      const rows = body.version === 0 ? result.rows : (await c.query("UPDATE app.content SET title=$2,body=$3,published=$4,version=version+1,updated_at=now() WHERE slug=$1 AND version=$5 RETURNING *", [slug, body.title, body.body, body.published, body.version])).rows;
+      if (!rows.length) fail(409, "This page changed. Reload before editing again.");
+      await this.audit(c, a, a.id, "content.updated", { slug });
       return rows[0];
     });
   }
@@ -204,7 +223,7 @@ export class Platform {
       );
     if (resource === "children")
       return this.page(
-        "SELECT id,first_name,surname,birth_date,age_years,age_recorded_on FROM app.children WHERE parent_id=$1 ORDER BY first_name,id",
+        "SELECT id,first_name,surname,birth_date,age_years,age_recorded_on,area FROM app.children WHERE parent_id=$1 ORDER BY first_name,id",
         [a.id],
         paging,
       );
@@ -255,13 +274,13 @@ export class Platform {
       );
     }
     if (resource === "refunds" || resource === "subscriptions" || resource === "payment-exceptions") {
-      await this.require(a,"payments.read");
+      await this.require(a, "payments.read");
     } else if (resource === "corrections") {
-      await this.require(a,"content.manage");
+      await this.require(a, "content.manage");
     } else {
       this.admin(a);
       // Audit details can include finance references; generic admins cannot read them.
-      if (resource === "audit") await this.require(a,"payments.read");
+      if (resource === "audit") await this.require(a, "payments.read");
     }
     const adminLists: Record<string, string> = {
       audit: "SELECT * FROM app.audit ORDER BY created_at DESC,id",
@@ -285,7 +304,7 @@ export class Platform {
     if (a.role !== "admin") fail(403, "Admin access required.");
   }
   async require(a: Actor, capability: Capability) {
-    return transaction(this.db,c => requireCapability(c,a.id,capability));
+    return transaction(this.db, c => requireCapability(c, a.id, capability));
   }
   async me(id: string, email: string) {
     return transaction(this.db, async (c) => {
@@ -310,7 +329,7 @@ export class Platform {
       const roles = ["parent"];
       if (hasPartner) roles.push("partner");
       if (p.role === "admin") roles.push("superadmin");
-      const capabilities = (await c.query(`SELECT DISTINCT c.capability FROM app.platform_role_grants g JOIN app.role_capabilities c ON c.role=g.role WHERE g.user_id=$1 AND g.active ORDER BY c.capability`,[id])).rows.map(row => row.capability as string);
+      const capabilities = (await c.query(`SELECT DISTINCT c.capability FROM app.platform_role_grants g JOIN app.role_capabilities c ON c.role=g.role WHERE g.user_id=$1 AND g.active ORDER BY c.capability`, [id])).rows.map(row => row.capability as string);
       return { ...p, id: p.id as string, role: p.role as string, email: p.email as string, roles, capabilities };
     });
   }
@@ -339,7 +358,7 @@ export class Platform {
       `SELECT a.*,p.name AS provider_name,EXISTS(SELECT 1 FROM app.saved_activities saved WHERE saved.activity_id=a.id AND saved.user_id=$2::uuid) AS is_saved
        FROM app.activities a JOIN app.providers p ON p.id=a.provider_id
        WHERE a.id=$1 AND a.published AND p.status='approved'`,
-      [id,actor?.role === "public" ? null : actor?.id ?? null],
+      [id, actor?.role === "public" ? null : actor?.id ?? null],
     );
     if (!result.length) fail(404, "Activity not found.");
     return result[0];
@@ -385,7 +404,7 @@ export class Platform {
   }
   async publishActivity(a: Actor, id: string, published: boolean) {
     return transaction(this.db, async (c) => {
-      await requireCapability(c,a.id,"content.manage");
+      await requireCapability(c, a.id, "content.manage");
       const result = (
         await c.query(
           `UPDATE app.activities SET published=$2,version=version+1 WHERE id=$1
@@ -406,7 +425,7 @@ export class Platform {
   }
   async updateActivity(a: Actor, id: string, b: Record<string, any>) {
     return transaction(this.db, async (c) => {
-      await requireCapability(c,a.id,"content.manage");
+      await requireCapability(c, a.id, "content.manage");
       const result = (
         await c.query(
           `UPDATE app.activities SET title=$2,description=$3,category=$4,area=$5,min_age=$6,max_age=$7,price_fils=$8,policy=$9,version=version+1 WHERE id=$1 RETURNING id,version`,
@@ -459,7 +478,7 @@ export class Platform {
   }
   async reviewCorrection(a: Actor, id: string, status: string, reason: string) {
     return transaction(this.db, async (c) => {
-      await requireCapability(c,a.id,"content.manage");
+      await requireCapability(c, a.id, "content.manage");
       const result = (
         await c.query(
           "UPDATE app.corrections SET status=$2 WHERE id=$1 AND status='pending' RETURNING id",
@@ -473,7 +492,7 @@ export class Platform {
   }
   children(a: Actor) {
     return this.read(
-      "SELECT id,first_name,surname,birth_date,age_years,age_recorded_on FROM app.children WHERE parent_id=$1 ORDER BY first_name",
+      "SELECT id,first_name,surname,birth_date,age_years,age_recorded_on,area FROM app.children WHERE parent_id=$1 ORDER BY first_name",
       [a.id],
     );
   }
@@ -484,6 +503,7 @@ export class Platform {
       surname?: string;
       birthDate?: string;
       ageYears?: number;
+      area?: string;
     },
   ) {
     if ((b.birthDate !== undefined) === (b.ageYears !== undefined))
@@ -491,7 +511,7 @@ export class Platform {
     return transaction(this.db, async (c) => {
       const id = uid();
       await c.query(
-        "INSERT INTO app.children(id,parent_id,first_name,surname,birth_date,age_years,age_recorded_on) VALUES($1,$2,$3,$4,$5,$6,$7)",
+        "INSERT INTO app.children(id,parent_id,first_name,surname,birth_date,age_years,age_recorded_on,area) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
         [
           id,
           a.id,
@@ -500,6 +520,7 @@ export class Platform {
           b.birthDate ?? null,
           b.ageYears ?? null,
           b.ageYears === undefined ? null : dubaiDate(),
+          b.area ?? null,
         ],
       );
       await this.audit(c, a, id, "child.created");
@@ -514,6 +535,7 @@ export class Platform {
       surname?: string;
       birthDate?: string;
       ageYears?: number;
+      area?: string;
     },
   ) {
     if ((b.birthDate !== undefined) === (b.ageYears !== undefined))
@@ -521,7 +543,7 @@ export class Platform {
     return transaction(this.db, async (c) => {
       const updated = (
         await c.query(
-          `UPDATE app.children SET first_name=$3,surname=$4,birth_date=$5,age_years=$6,age_recorded_on=$7
+          `UPDATE app.children SET first_name=$3,surname=$4,birth_date=$5,age_years=$6,age_recorded_on=$7,area=$8
          WHERE id=$1 AND parent_id=$2 RETURNING id`,
           [
             id,
@@ -531,6 +553,7 @@ export class Platform {
             b.birthDate ?? null,
             b.ageYears ?? null,
             b.ageYears === undefined ? null : dubaiDate(),
+            b.area ?? null,
           ],
         )
       ).rows[0];
@@ -591,6 +614,98 @@ export class Platform {
       return response;
     });
   }
+  private async validateEligibleChildren(
+    c: Connection,
+    parentId: string,
+    childIds: string[],
+    s: Record<string, any>,
+  ) {
+    const kids = (
+      await c.query(
+        "SELECT * FROM app.children WHERE parent_id=$1 AND NOT archived AND id=ANY($2::uuid[])",
+        [parentId, childIds],
+      )
+    ).rows;
+    if (kids.length !== childIds.length)
+      fail(422, "Select children from your own account.");
+    const start = new Date(dubaiDate(new Date(s.starts_at)));
+    for (const k of kids) {
+      if (k.birth_date) {
+        const age = ageOnDate(new Date(k.birth_date), start);
+        if (age < s.min_age || age > s.max_age)
+          fail(422, "A selected child is outside the activity age range.");
+      } else {
+        const [youngest, oldest] = possibleAges(
+          k.age_years,
+          new Date(k.age_recorded_on),
+          start,
+        );
+        if (oldest < s.min_age || youngest > s.max_age)
+          fail(422, "A selected child is outside the activity age range.");
+        if (youngest < s.min_age || oldest > s.max_age)
+          fail(
+            422,
+            "An exact birth date is required to check this activity's age limits.",
+          );
+      }
+    }
+    return kids;
+  }
+  async basket(
+    a: Actor,
+    baseKey: string,
+    items: Array<{
+      clientKey: string;
+      sessionId: string;
+      activityVersion: number;
+      childIds: string[];
+      policyAccepted: true;
+    }>,
+  ) {
+    const results: Array<
+      | { clientKey: string; ok: true; id: string }
+      | { clientKey: string; ok: false; status: number; message: string }
+    > = [];
+    for (const item of items) {
+      try {
+        const created = await this.request(a, `${baseKey}:${item.clientKey}`, {
+          sessionId: item.sessionId,
+          activityVersion: item.activityVersion,
+          childIds: item.childIds,
+          policyAccepted: item.policyAccepted,
+        });
+        results.push({ clientKey: item.clientKey, ok: true, id: created.id });
+      } catch (err: unknown) {
+        const code =
+          typeof err === "object" && err !== null && "code" in err
+            ? (err as { code?: unknown }).code
+            : undefined;
+        if (code === "23505") {
+          results.push({
+            clientKey: item.clientKey,
+            ok: false,
+            status: 409,
+            message: "A matching active record already exists.",
+          });
+        } else {
+          const status =
+            typeof err === "object" &&
+              err !== null &&
+              "status" in err &&
+              typeof (err as { status?: unknown }).status === "number"
+              ? (err as { status: number }).status
+              : 500;
+          results.push({
+            clientKey: item.clientKey,
+            ok: false,
+            status,
+            message: err instanceof Error ? err.message : "Request failed.",
+          });
+        }
+      }
+    }
+    return { results };
+  }
   async request(
     a: Actor,
     key: string,
@@ -608,35 +723,7 @@ export class Platform {
         fail(409, "This session is no longer accepting requests.");
       if (b.activityVersion !== s.listing_version)
         fail(409, "The activity price or terms changed. Review the current listing.");
-      const kids = (
-        await c.query(
-          "SELECT * FROM app.children WHERE parent_id=$1 AND NOT archived AND id=ANY($2::uuid[])",
-          [a.id, b.childIds],
-        )
-      ).rows;
-      if (kids.length !== b.childIds.length)
-        fail(422, "Select children from your own account.");
-      for (const k of kids) {
-        const start = new Date(dubaiDate(new Date(s.starts_at)));
-        if (k.birth_date) {
-          const age = ageOnDate(new Date(k.birth_date), start);
-          if (age < s.min_age || age > s.max_age)
-            fail(422, "A selected child is outside the activity age range.");
-        } else {
-          const [youngest, oldest] = possibleAges(
-            k.age_years,
-            new Date(k.age_recorded_on),
-            start,
-          );
-          if (oldest < s.min_age || youngest > s.max_age)
-            fail(422, "A selected child is outside the activity age range.");
-          if (youngest < s.min_age || oldest > s.max_age)
-            fail(
-              422,
-              "An exact birth date is required to check this activity's age limits.",
-            );
-        }
-      }
+      const kids = await this.validateEligibleChildren(c, a.id, b.childIds, s);
       const id = uid(),
         due = new Date(
           Math.min(Date.now() + 86400000, new Date(s.cutoff_at).getTime()),
@@ -688,9 +775,15 @@ export class Platform {
     b: {
       action: string;
       version: number;
+      listingVersion?: number;
+      unitPriceFils?: number;
+      agreedPolicy?: string;
+      policyAccepted?: true;
       reason?: string;
       amountFils?: number;
       reference?: string;
+      sessionId?: string;
+      childIds?: string[];
     },
   ) {
     return this.command(
@@ -719,6 +812,19 @@ export class Platform {
         const parent = booking.parent_id === a.id,
           provider = Boolean(owner?.can_respond),
           admin = Boolean(owner?.can_override);
+        if (!parent && b.action === "offer" && b.childIds) {
+          const originals: string[] = (booking.snapshot?.children ?? []).map((child: { id: string }) => child.id);
+          const aliases = new Map(originals.map((childId) => {
+            const hex = createHash("md5").update(`${id}:${childId}`).digest("hex");
+            const alias = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
+            return [alias, childId];
+          }));
+          b = { ...b, childIds: b.childIds.map((alias) => {
+            const childId = aliases.get(alias);
+            if (!childId) fail(422, "Offered participants must belong to this request.");
+            return childId;
+          }) };
+        }
         // Access, action capability and step-up were checked before idempotency lookup.
         if (b.version !== booking.version)
           fail(409, "This booking changed. Refresh before continuing.");
@@ -728,26 +834,38 @@ export class Platform {
           reviewDue = booking.review_due_at,
           paymentStarted = booking.payment_started_at,
           offer = booking.offer,
-          amount = booking.amount_fils;
-        const session = (
+          amount = booking.amount_fils,
+          bookingSessionId = booking.session_id,
+          quantity = booking.quantity,
+          snapshot = booking.snapshot;
+        let session = (
           await c.query("SELECT * FROM app.sessions WHERE id=$1 FOR UPDATE", [
             booking.session_id,
           ])
         ).rows[0];
         const now = new Date();
         const cutoff = new Date(session.cutoff_at);
-        const hold = async () => {
-          if (owner.status !== 'approved') fail(409,"Provider is not currently accepting bookings.");
-          if (cutoff <= now) fail(409, "Booking cutoff has passed.");
-          if (session.allocated + booking.quantity > session.capacity)
+        const hold = async (targetSession = session, qty = quantity) => {
+          const targetCutoff = new Date(targetSession.cutoff_at);
+          if (owner.status !== 'approved') fail(409, "Provider is not currently accepting bookings.");
+          if (targetCutoff <= now) fail(409, "Booking cutoff has passed.");
+          if (targetSession.allocated + qty > targetSession.capacity)
             fail(409, "Not enough places remain.");
           await c.query(
             "UPDATE app.sessions SET allocated=allocated+$2 WHERE id=$1",
-            [session.id, booking.quantity],
+            [targetSession.id, qty],
           );
           held = true;
-          due = new Date(Math.min(Date.now() + 86400000, cutoff.getTime()));
+          due = new Date(Math.min(Date.now() + 86400000, targetCutoff.getTime()));
         };
+        const heldSessionId = () =>
+          booking.state === "OFFER_PENDING" && booking.offer?.sessionId
+            ? booking.offer.sessionId
+            : booking.session_id;
+        const heldQuantity = () =>
+          booking.state === "OFFER_PENDING" && Array.isArray(booking.offer?.childIds)
+            ? booking.offer.childIds.length
+            : booking.quantity;
         if (b.action === "accept") {
           if (!provider && !admin) fail(403, "Provider access required.");
           if (state !== "REQUESTED" || new Date(booking.response_due_at) <= now)
@@ -755,31 +873,155 @@ export class Platform {
           await hold();
           paymentStarted = now;
           state = "PAYMENT_DUE";
+        } else if (b.action === "edit-request") {
+          if (!parent) fail(403, "Parent access required.");
+          if (state !== "REQUESTED" || new Date(booking.response_due_at) <= now)
+            fail(409, "Request is no longer editable.");
+          if (!b.childIds?.length) fail(422, "Select at least one child.");
+          const listing = (
+            await c.query(
+              `SELECT s.*,a.version AS listing_version,a.title,a.price_fils,a.policy,a.min_age,a.max_age,a.published,p.status AS provider_status,p.name AS provider_name
+               FROM app.sessions s JOIN app.activities a ON a.id=s.activity_id JOIN app.providers p ON p.id=a.provider_id
+               WHERE s.id=$1 FOR SHARE OF a,p`,
+              [booking.session_id],
+            )
+          ).rows[0];
+          if (!listing || !listing.published || listing.provider_status !== "approved" || new Date(listing.cutoff_at) <= now)
+            fail(409, "This session is no longer accepting requests.");
+          if (b.listingVersion !== listing.listing_version || b.unitPriceFils !== listing.price_fils || b.agreedPolicy !== listing.policy)
+            fail(409, "Activity price or terms changed. Refresh and review them before editing.");
+          if (b.policyAccepted !== true)
+            fail(422, "Review and accept the current activity terms before editing.");
+          const kids = await this.validateEligibleChildren(c, a.id, b.childIds, listing);
+          await c.query("DELETE FROM app.participants WHERE booking_id=$1", [id]);
+          for (const child of kids) {
+            await c.query(
+              "INSERT INTO app.participants(booking_id,child_id,session_id) VALUES($1,$2,$3)",
+              [id, child.id, booking.session_id],
+            );
+          }
+          quantity = kids.length;
+          amount = kids.length * listing.price_fils;
+          snapshot = {
+            ...snapshot,
+            listingVersion: listing.listing_version,
+            title: listing.title,
+            provider: listing.provider_name,
+            startsAt: listing.starts_at,
+            policy: listing.policy,
+            children: kids.map((k) => ({
+              id: k.id,
+              firstName: k.first_name,
+              surname: k.surname,
+            })),
+            unitPriceFils: listing.price_fils,
+            currency: "AED",
+          };
         } else if (b.action === "offer") {
           if (!provider && !admin) fail(403, "Provider access required.");
-          if (state !== "REQUESTED" || new Date(booking.response_due_at) <= now)
+          const isInitial = state === "REQUESTED" && new Date(booking.response_due_at) > now;
+          const isReplace = state === "OFFER_PENDING" && offer && new Date(offer.expiresAt) > now;
+          if (!isInitial && !isReplace)
             fail(409, "Request is no longer actionable.");
           if (!b.amountFils) fail(422, "Enter an offer total.");
-          await hold();
+          const originalChildIds: string[] = Array.isArray(snapshot?.children)
+            ? snapshot.children.map((x: { id: string }) => x.id)
+            : [];
+          const offeredChildIds = b.childIds ?? originalChildIds;
+          if (!offeredChildIds.length || offeredChildIds.some((cid) => !originalChildIds.includes(cid)))
+            fail(422, "Offered children must belong to the original request.");
+          const targetSessionId = b.sessionId ?? booking.session_id;
+          if (isReplace && held) {
+            await c.query(
+              "UPDATE app.sessions SET allocated=allocated-$2 WHERE id=$1",
+              [heldSessionId(), heldQuantity()],
+            );
+            held = false;
+          }
+          let targetSession =
+            targetSessionId === booking.session_id
+              ? (await c.query("SELECT * FROM app.sessions WHERE id=$1 FOR UPDATE", [targetSessionId])).rows[0]
+              : (await c.query("SELECT * FROM app.sessions WHERE id=$1 FOR UPDATE", [targetSessionId])).rows[0];
+          if (!targetSession || targetSession.activity_id !== session.activity_id)
+            fail(422, "Offer session must belong to the same activity.");
+          const actMeta = (
+            await c.query("SELECT min_age,max_age FROM app.activities WHERE id=$1", [session.activity_id])
+          ).rows[0];
+          await this.validateEligibleChildren(c, booking.parent_id, offeredChildIds, {
+            starts_at: targetSession.starts_at,
+            min_age: actMeta.min_age,
+            max_age: actMeta.max_age,
+          });
+          await hold(targetSession, offeredChildIds.length);
           due = null;
+          await c.query("UPDATE app.participants SET active=false WHERE booking_id=$1", [id]);
+          for (const cid of offeredChildIds) {
+            await c.query(
+              `INSERT INTO app.participants(booking_id,child_id,session_id,active) VALUES($1,$2,$3,true)
+               ON CONFLICT(booking_id,child_id) DO UPDATE SET session_id=$3,active=true`,
+              [id, cid, targetSession.id],
+            );
+          }
+          const baseExpiry = isReplace
+            ? new Date(offer.expiresAt).getTime()
+            : now.getTime() + 86400000;
           offer = {
             amountFils: b.amountFils,
             reason: b.reason,
             version: booking.version + 1,
             issuedAt: now.toISOString(),
-            expiresAt: new Date(Math.min(now.getTime() + 86400000, cutoff.getTime())).toISOString(),
+            expiresAt: new Date(Math.min(baseExpiry, new Date(targetSession.cutoff_at).getTime())).toISOString(),
+            sessionId: targetSession.id,
+            startsAt: targetSession.starts_at,
+            childIds: offeredChildIds,
+            allocations: allocateFils(b.amountFils, offeredChildIds),
           };
           state = "OFFER_PENDING";
         } else if (b.action === "accept-offer") {
           if (!parent) fail(403, "Parent approval required.");
           if (state !== "OFFER_PENDING" || !offer)
             fail(409, "No current offer.");
-          if (new Date(offer.expiresAt) <= now || cutoff <= now)
-            fail(409,"Offer window is closed.");
-          if (owner.status !== "approved") fail(409,"Provider is not currently accepting bookings.");
-          amount = offer.amountFils;
-          if (!held) await hold(); // Existing offers issued before migration 007 had no hold.
-          due = new Date(Math.min(now.getTime() + 86400000, cutoff.getTime()));
+          const targetSessionId = offer.sessionId ?? booking.session_id;
+          const targetSession =
+            targetSessionId === booking.session_id
+              ? session
+              : (await c.query("SELECT * FROM app.sessions WHERE id=$1 FOR UPDATE", [targetSessionId])).rows[0];
+          const targetCutoff = new Date(targetSession.cutoff_at);
+          if (new Date(offer.expiresAt) <= now || targetCutoff <= now)
+            fail(409, "Offer window is closed.");
+          if (owner.status !== "approved") fail(409, "Provider is not currently accepting bookings.");
+          const offeredChildIds: string[] = Array.isArray(offer.childIds)
+            ? offer.childIds
+            : (snapshot?.children ?? []).map((x: { id: string }) => x.id);
+          const acceptedChildIds = b.childIds ?? offeredChildIds;
+          if (!acceptedChildIds.length || acceptedChildIds.some((cid) => !offeredChildIds.includes(cid)))
+            fail(422, "Accepted children must be a subset of the offered children.");
+          const allocs: Record<string, number> =
+            offer.allocations ?? allocateFils(offer.amountFils, offeredChildIds);
+          amount = acceptedChildIds.reduce((sum, cid) => sum + (allocs[cid] ?? 0), 0);
+          if (!held) {
+            await hold(targetSession, acceptedChildIds.length);
+          } else if (acceptedChildIds.length < offeredChildIds.length) {
+            const unused = offeredChildIds.length - acceptedChildIds.length;
+            await c.query(
+              "UPDATE app.sessions SET allocated=allocated-$2 WHERE id=$1",
+              [targetSession.id, unused],
+            );
+            await c.query(
+              "UPDATE app.participants SET active=false WHERE booking_id=$1 AND NOT (child_id=ANY($2::uuid[]))",
+              [id, acceptedChildIds],
+            );
+          }
+          bookingSessionId = targetSession.id;
+          quantity = acceptedChildIds.length;
+          if (Array.isArray(snapshot?.children)) {
+            snapshot = {
+              ...snapshot,
+              startsAt: targetSession.starts_at,
+              children: snapshot.children.filter((x: { id: string }) => acceptedChildIds.includes(x.id)),
+            };
+          }
+          due = new Date(Math.min(now.getTime() + 86400000, targetCutoff.getTime()));
           paymentStarted = now;
           state = "PAYMENT_DUE";
         } else if (b.action === "reject-offer") {
@@ -813,7 +1055,7 @@ export class Platform {
           reviewDue = new Date(Math.min(now.getTime() + 86400000, cutoff.getTime()));
           state = "PAYMENT_CHECKING";
         } else if (b.action === "verify") {
-          await requireCapability(c,a.id,"payments.verify");
+          await requireCapability(c, a.id, "payments.verify");
           requireStepUp(a);
           if (!this.financeEnabled)
             fail(
@@ -823,14 +1065,14 @@ export class Platform {
           if (state !== "PAYMENT_CHECKING")
             fail(409, "No payment is awaiting review.");
           if (!reviewDue || new Date(reviewDue) <= now || cutoff <= now)
-            fail(409,"Payment review window is closed.");
+            fail(409, "Payment review window is closed.");
           await c.query(
             "UPDATE app.payments SET status='verified',verified_by=$2 WHERE booking_id=$1",
             [id, a.id],
           );
           state = "CONFIRMED";
         } else if (b.action === "cancel") {
-          if (!parent && !provider && !admin) fail(403,"Booking cancellation capability required.");
+          if (!parent && !provider && !admin) fail(403, "Booking cancellation capability required.");
           if (!b.reason) fail(422, "A cancellation reason is required.");
           if (["CANCELLED", "EXPIRED", "DECLINED"].includes(state))
             fail(409, "Booking has already ended.");
@@ -861,7 +1103,7 @@ export class Platform {
           if (held)
             await c.query(
               "UPDATE app.sessions SET allocated=allocated-$2 WHERE id=$1",
-              [session.id, booking.quantity],
+              [heldSessionId(), heldQuantity()],
             );
           held = false;
           await c.query(
@@ -870,8 +1112,8 @@ export class Platform {
           );
         }
         await c.query(
-          "UPDATE app.bookings SET state=$2,held=$3,payment_due_at=$4,offer=$5,amount_fils=$6,review_due_at=$7,payment_started_at=$8,version=version+1 WHERE id=$1",
-          [id, state, held, due, offer ? JSON.stringify(offer) : null, amount, reviewDue, paymentStarted],
+          "UPDATE app.bookings SET session_id=$2,quantity=$3,snapshot=$4,state=$5,held=$6,payment_due_at=$7,offer=$8,amount_fils=$9,review_due_at=$10,payment_started_at=$11,version=version+1 WHERE id=$1",
+          [id, bookingSessionId, quantity, JSON.stringify(snapshot), state, held, due, offer ? JSON.stringify(offer) : null, amount, reviewDue, paymentStarted],
         );
         await this.audit(c, a, id, b.action, {
           reason: b.reason,
@@ -903,16 +1145,16 @@ export class Platform {
         )
           fail(403, "Provider access required.");
         if (b.action === "verify") {
-          await requireCapability(c,a.id,"payments.verify");
+          await requireCapability(c, a.id, "payments.verify");
           requireStepUp(a);
         }
-        if (["accept","offer","decline","cancel"].includes(b.action) &&
+        if (["accept", "offer", "decline", "cancel"].includes(b.action) &&
           !allowed.partner_access && allowed.can_override && !b.reason?.trim())
-          fail(422,"An override reason is required.");
+          fail(422, "An override reason is required.");
         if (b.action === "cancel" && allowed.parent_id !== a.id && !allowed.partner_access && !allowed.can_override)
-          fail(403,"Booking cancellation capability required.");
+          fail(403, "Booking cancellation capability required.");
         if (
-          ["accept-offer", "proof"].includes(b.action) &&
+          ["edit-request", "accept-offer", "reject-offer", "proof"].includes(b.action) &&
           allowed.parent_id !== a.id
         )
           fail(403, "Parent access required.");
@@ -1002,93 +1244,93 @@ export class Platform {
     const owner = (await c.query(`SELECT 1 FROM app.providers p
       JOIN app.provider_memberships m ON m.provider_id=p.id AND m.user_id=$2
       WHERE p.id=$1 AND p.owner_id=$2 AND p.status='approved'
-        AND m.role='owner' AND m.active FOR UPDATE OF p`, [providerId,a.id])).rows[0];
-    if (!owner) fail(404,"Provider not found.");
+        AND m.role='owner' AND m.active FOR UPDATE OF p`, [providerId, a.id])).rows[0];
+    if (!owner) fail(404, "Provider not found.");
     if (stepUp) requireStepUp(a);
   }
   async branches(a: Actor, providerId: string, paging: Pagination) {
-    await transaction(this.db, c => this.requireProviderOwner(c,a,providerId,false));
+    await transaction(this.db, c => this.requireProviderOwner(c, a, providerId, false));
     return this.page(`SELECT b.id,b.name,b.active FROM app.provider_branches b
       WHERE b.provider_id=$1 AND EXISTS(
         SELECT 1 FROM app.providers p JOIN app.provider_memberships m
           ON m.provider_id=p.id AND m.user_id=$2 AND m.role='owner' AND m.active
         WHERE p.id=b.provider_id AND p.owner_id=$2 AND p.status='approved')
-      ORDER BY b.name,b.id`,[providerId,a.id],paging);
+      ORDER BY b.name,b.id`, [providerId, a.id], paging);
   }
   async createBranch(a: Actor, providerId: string, name: string) {
     return transaction(this.db, async c => {
-      await this.requireProviderOwner(c,a,providerId);
+      await this.requireProviderOwner(c, a, providerId);
       const id = uid();
       const branch = (await c.query(`INSERT INTO app.provider_branches(id,provider_id,name)
-        VALUES($1,$2,$3) RETURNING id,provider_id,name,active`,[id,providerId,name.trim()])).rows[0];
-      await this.audit(c,a,id,"branch.created",{providerId,name:branch.name});
+        VALUES($1,$2,$3) RETURNING id,provider_id,name,active`, [id, providerId, name.trim()])).rows[0];
+      await this.audit(c, a, id, "branch.created", { providerId, name: branch.name });
       return branch;
     });
   }
   async setBranchRole(a: Actor, providerId: string, branchId: string, userId: string,
     role: "branch_manager" | "booking_staff" | "content_staff", active: boolean) {
     return transaction(this.db, async c => {
-      await this.requireProviderOwner(c,a,providerId);
+      await this.requireProviderOwner(c, a, providerId);
       const branch = (await c.query(`SELECT active FROM app.provider_branches
-        WHERE provider_id=$1 AND id=$2`,[providerId,branchId])).rows[0];
-      if (!branch || (active && !branch.active)) fail(404,"Active branch not found.");
+        WHERE provider_id=$1 AND id=$2`, [providerId, branchId])).rows[0];
+      if (!branch || (active && !branch.active)) fail(404, "Active branch not found.");
       const member = active && (await c.query(`SELECT 1 FROM app.provider_memberships m
         JOIN app.profiles p ON p.id=m.user_id AND p.active
-        WHERE m.provider_id=$1 AND m.user_id=$2 AND m.role='staff' AND m.active`,[providerId,userId])).rows[0];
-      if (active && !member) fail(404,"Active staff member not found.");
+        WHERE m.provider_id=$1 AND m.user_id=$2 AND m.role='staff' AND m.active`, [providerId, userId])).rows[0];
+      if (active && !member) fail(404, "Active staff member not found.");
       const changed = active
         ? await c.query(`INSERT INTO app.provider_branch_roles(provider_id,branch_id,user_id,role,active)
             VALUES($1,$2,$3,$4,true) ON CONFLICT(provider_id,branch_id,user_id,role)
-            DO UPDATE SET active=true WHERE NOT app.provider_branch_roles.active RETURNING active`,[providerId,branchId,userId,role])
+            DO UPDATE SET active=true WHERE NOT app.provider_branch_roles.active RETURNING active`, [providerId, branchId, userId, role])
         : await c.query(`UPDATE app.provider_branch_roles SET active=false
-            WHERE provider_id=$1 AND branch_id=$2 AND user_id=$3 AND role=$4 AND active RETURNING active`,[providerId,branchId,userId,role]);
-      if (changed.rows.length) await this.audit(c,a,userId,"branch_role.changed",{providerId,branchId,role,active});
-      return {providerId,branchId,userId,role,active};
+            WHERE provider_id=$1 AND branch_id=$2 AND user_id=$3 AND role=$4 AND active RETURNING active`, [providerId, branchId, userId, role]);
+      if (changed.rows.length) await this.audit(c, a, userId, "branch_role.changed", { providerId, branchId, role, active });
+      return { providerId, branchId, userId, role, active };
     });
   }
   async setBookingAssignment(a: Actor, providerId: string, bookingId: string, userId: string, assigned: boolean) {
     return transaction(this.db, async c => {
-      await this.requireProviderOwner(c,a,providerId);
+      await this.requireProviderOwner(c, a, providerId);
       const booking = (await c.query(`SELECT act.branch_id FROM app.bookings b
         JOIN app.sessions s ON s.id=b.session_id JOIN app.activities act ON act.id=s.activity_id
         JOIN app.provider_branches branch ON branch.id=act.branch_id AND branch.provider_id=b.provider_id
-        WHERE b.provider_id=$1 AND b.id=$2 FOR UPDATE OF b`,[providerId,bookingId])).rows[0];
-      if (!booking) fail(404,"Booking not found.");
+        WHERE b.provider_id=$1 AND b.id=$2 FOR UPDATE OF b`, [providerId, bookingId])).rows[0];
+      if (!booking) fail(404, "Booking not found.");
       const staff = assigned && (await c.query(`SELECT 1 FROM app.provider_memberships m
         JOIN app.profiles p ON p.id=m.user_id AND p.active
         JOIN app.provider_branch_roles r ON r.provider_id=m.provider_id AND r.user_id=m.user_id
         JOIN app.provider_branches branch ON branch.provider_id=r.provider_id AND branch.id=r.branch_id AND branch.active
         WHERE m.provider_id=$1 AND m.user_id=$2 AND m.role='staff' AND m.active
-          AND r.branch_id=$3 AND r.role='booking_staff' AND r.active`,[providerId,userId,booking.branch_id])).rows[0];
-      if (assigned && !staff) fail(404,"Active booking staff for this branch not found.");
+          AND r.branch_id=$3 AND r.role='booking_staff' AND r.active`, [providerId, userId, booking.branch_id])).rows[0];
+      if (assigned && !staff) fail(404, "Active booking staff for this branch not found.");
       const changed = assigned
         ? await c.query(`INSERT INTO app.booking_staff_assignments(provider_id,booking_id,user_id)
-            VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING user_id`,[providerId,bookingId,userId])
+            VALUES($1,$2,$3) ON CONFLICT DO NOTHING RETURNING user_id`, [providerId, bookingId, userId])
         : await c.query(`DELETE FROM app.booking_staff_assignments WHERE provider_id=$1 AND booking_id=$2 AND user_id=$3
-            RETURNING user_id`,[providerId,bookingId,userId]);
-      if (changed.rows.length) await this.audit(c,a,bookingId,"booking_assignment.changed",{providerId,userId,assigned});
-      return {providerId,bookingId,userId,assigned};
+            RETURNING user_id`, [providerId, bookingId, userId]);
+      if (changed.rows.length) await this.audit(c, a, bookingId, "booking_assignment.changed", { providerId, userId, assigned });
+      return { providerId, bookingId, userId, assigned };
     });
   }
   async branchRoles(a: Actor, providerId: string, branchId: string, paging: Pagination) {
-    await transaction(this.db, c => this.requireProviderOwner(c,a,providerId));
+    await transaction(this.db, c => this.requireProviderOwner(c, a, providerId));
     return this.page(`SELECT r.user_id,r.role,r.active,p.email FROM app.provider_branch_roles r
       JOIN app.profiles p ON p.id=r.user_id
       WHERE r.provider_id=$1 AND r.branch_id=$2 AND EXISTS(
         SELECT 1 FROM app.providers o JOIN app.provider_memberships m ON m.provider_id=o.id
         WHERE o.id=r.provider_id AND o.owner_id=$3 AND o.status='approved'
           AND m.user_id=$3 AND m.role='owner' AND m.active)
-      ORDER BY p.email,r.user_id,r.role`,[providerId,branchId,a.id],paging);
+      ORDER BY p.email,r.user_id,r.role`, [providerId, branchId, a.id], paging);
   }
   async bookingAssignments(a: Actor, providerId: string, bookingId: string, paging: Pagination) {
-    await transaction(this.db, c => this.requireProviderOwner(c,a,providerId));
+    await transaction(this.db, c => this.requireProviderOwner(c, a, providerId));
     return this.page(`SELECT x.user_id,p.email FROM app.booking_staff_assignments x
       JOIN app.profiles p ON p.id=x.user_id
       WHERE x.provider_id=$1 AND x.booking_id=$2 AND EXISTS(
         SELECT 1 FROM app.providers o JOIN app.provider_memberships m ON m.provider_id=o.id
         WHERE o.id=x.provider_id AND o.owner_id=$3 AND o.status='approved'
           AND m.user_id=$3 AND m.role='owner' AND m.active)
-      ORDER BY p.email,x.user_id`,[providerId,bookingId,a.id],paging);
+      ORDER BY p.email,x.user_id`, [providerId, bookingId, a.id], paging);
   }
   async apply(a: Actor, b: { name: string; description: string }) {
     return transaction(this.db, async (c) => {
@@ -1102,7 +1344,7 @@ export class Platform {
         "INSERT INTO app.provider_memberships(provider_id,user_id,role) VALUES($1,$2,'owner')",
         [id, a.id],
       );
-      await c.query("INSERT INTO app.provider_branches(id,provider_id,name) VALUES($1,$1,'Default branch')",[id]);
+      await c.query("INSERT INTO app.provider_branches(id,provider_id,name) VALUES($1,$1,'Default branch')", [id]);
       return { id };
     });
   }
@@ -1132,11 +1374,11 @@ export class Platform {
       const branchId = b.branchId ?? b.providerId;
       const permission = (await c.query(`SELECT app.has_capability($1,'content.manage') AS content,
         app.provider_capability($1,$2,$3,'listings.draft') AS draft,
-        EXISTS(SELECT 1 FROM app.provider_branches WHERE provider_id=$2 AND id=$3 AND active) AS branch`,[a.id,b.providerId,branchId])).rows[0];
-      if (!permission.branch) fail(404,"Provider branch not found.");
+        EXISTS(SELECT 1 FROM app.provider_branches WHERE provider_id=$2 AND id=$3 AND active) AS branch`, [a.id, b.providerId, branchId])).rows[0];
+      if (!permission.branch) fail(404, "Provider branch not found.");
       if (b.published) {
         const provider = (await c.query("SELECT status FROM app.providers WHERE id=$1 FOR SHARE", [b.providerId])).rows[0];
-        if (provider?.status !== 'approved') fail(409,"Only approved providers may have published activities.");
+        if (provider?.status !== 'approved') fail(409, "Only approved providers may have published activities.");
       }
       if (!permission.content) {
         if (!permission.draft) fail(403, "Approved partner listing capability required.");
@@ -1177,7 +1419,7 @@ export class Platform {
           .read(`SELECT (SELECT count(*)::int FROM app.providers WHERE status='pending') AS pending_providers,
         (SELECT count(*)::int FROM app.activities WHERE NOT published AND app.has_capability($1,'content.manage')) AS draft_activities,
         (SELECT count(*)::int FROM app.bookings b WHERE state='REQUESTED' AND app.can_access_booking($1,b.id)) AS open_requests,
-        (SELECT count(*)::int FROM app.refunds WHERE status='pending' AND app.has_capability($1,'payments.read')) AS pending_refunds`,[a.id])
+        (SELECT count(*)::int FROM app.refunds WHERE status='pending' AND app.has_capability($1,'payments.read')) AS pending_refunds`, [a.id])
       )[0],
       financeEnabled: this.financeEnabled,
       whatsappEnabled: false,
@@ -1245,7 +1487,7 @@ export class Platform {
   async completeRefund(a: Actor, id: string, reference: string) {
     if (!this.financeEnabled) fail(409, "Finance workflow is disabled.");
     return transaction(this.db, async (c) => {
-      await requireCapability(c,a.id,"refunds.complete");
+      await requireCapability(c, a.id, "refunds.complete");
       requireStepUp(a);
       const refund = (
         await c.query("SELECT * FROM app.refunds WHERE id=$1 FOR UPDATE", [id])
@@ -1256,7 +1498,7 @@ export class Platform {
         "UPDATE app.refunds SET status='completed',evidence=$2,completed_by=$3 WHERE id=$1",
         [id, reference, a.id],
       );
-      await this.audit(c, a, id, "refund.completed", { reference, capability:"refunds.complete" });
+      await this.audit(c, a, id, "refund.completed", { reference, capability: "refunds.complete" });
       return { id, status: "completed" };
     });
   }
@@ -1300,9 +1542,18 @@ export class Platform {
         )
       ).rows;
       for (const b of rows) {
+        const releaseSessionId =
+          b.state === "OFFER_PENDING" && b.offer?.sessionId
+            ? b.offer.sessionId
+            : b.session_id;
+        const releaseQty = b.held
+          ? b.state === "OFFER_PENDING" && Array.isArray(b.offer?.childIds)
+            ? b.offer.childIds.length
+            : b.quantity
+          : 0;
         await c.query(
           "UPDATE app.sessions SET allocated=allocated-$2 WHERE id=$1",
-          [b.session_id, b.held ? b.quantity : 0],
+          [releaseSessionId, releaseQty],
         );
         await c.query(
           "UPDATE app.bookings SET state='EXPIRED',held=false,version=version+1 WHERE id=$1",
@@ -1314,12 +1565,12 @@ export class Platform {
         );
         let exceptionId: string | undefined;
         if (b.state === "PAYMENT_CHECKING") {
-          const payment = (await c.query("SELECT id FROM app.payments WHERE booking_id=$1",[b.id])).rows[0];
+          const payment = (await c.query("SELECT id FROM app.payments WHERE booking_id=$1", [b.id])).rows[0];
           if (payment) {
             exceptionId = uid();
             await c.query(`INSERT INTO app.payment_exceptions(id,booking_id,payment_id,reason)
               VALUES($1,$2,$3,'review_expired') ON CONFLICT(booking_id) DO NOTHING`,
-              [exceptionId,b.id,payment.id]);
+              [exceptionId, b.id, payment.id]);
           }
         }
         const event = b.state === "PAYMENT_CHECKING" ? "payment.review_expired" : "booking.expired";
@@ -1329,21 +1580,21 @@ export class Platform {
         );
         const auditId = uid();
         await c.query("INSERT INTO app.audit(id,subject_id,action,details) VALUES($1,$2,$3,$4)",
-          [auditId,b.id,event,JSON.stringify({source:"expiry_worker",previous:b.state,exceptionId})]);
-        await recordNotifications(c,auditId,b.id,event);
+          [auditId, b.id, event, JSON.stringify({ source: "expiry_worker", previous: b.state, exceptionId })]);
+        await recordNotifications(c, auditId, b.id, event);
       }
       return rows.length;
     });
   }
   async remind(batchSize = 100) {
     if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 100)
-      fail(422,"Reminder batch size must be between 1 and 100.");
+      fail(422, "Reminder batch size must be between 1 and 100.");
     return transaction(this.db, async c => {
       const windows = [
-        {kind:"request",state:"REQUESTED",due:"b.response_due_at",opened:"b.created_at",join:""},
-        {kind:"offer",state:"OFFER_PENDING",due:"(b.offer->>'expiresAt')::timestamptz",opened:"(b.offer->>'issuedAt')::timestamptz",join:""},
-        {kind:"payment",state:"PAYMENT_DUE",due:"b.payment_due_at",opened:"b.payment_started_at",join:""},
-        {kind:"review",state:"PAYMENT_CHECKING",due:"b.review_due_at",opened:"p.submitted_at",join:"JOIN app.payments p ON p.booking_id=b.id"},
+        { kind: "request", state: "REQUESTED", due: "b.response_due_at", opened: "b.created_at", join: "" },
+        { kind: "offer", state: "OFFER_PENDING", due: "(b.offer->>'expiresAt')::timestamptz", opened: "(b.offer->>'issuedAt')::timestamptz", join: "" },
+        { kind: "payment", state: "PAYMENT_DUE", due: "b.payment_due_at", opened: "b.payment_started_at", join: "" },
+        { kind: "review", state: "PAYMENT_CHECKING", due: "b.review_due_at", opened: "p.submitted_at", join: "JOIN app.payments p ON p.booking_id=b.id" },
       ] as const;
       let count = 0;
       for (const window of windows) {
@@ -1353,18 +1604,18 @@ export class Platform {
             AND ${window.due}>${window.opened}+interval '1 hour'
             AND NOT EXISTS(SELECT 1 FROM app.booking_reminders r WHERE r.booking_id=b.id AND r.kind=$2)
           ORDER BY ${window.due},b.id LIMIT $3 FOR UPDATE OF b SKIP LOCKED`,
-          [window.state,window.kind,batchSize-count])).rows;
+          [window.state, window.kind, batchSize - count])).rows;
         for (const row of rows) {
           if (new Date(row.due_at) <= new Date()) continue;
           const inserted = await c.query(`INSERT INTO app.booking_reminders(booking_id,kind)
-            VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING booking_id`,[row.id,window.kind]);
+            VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING booking_id`, [row.id, window.kind]);
           if (!inserted.rows.length) continue;
           const event = `booking.${window.kind}_reminder`;
           const auditId = uid();
           await c.query("INSERT INTO app.audit(id,subject_id,action,details) VALUES($1,$2,$3,$4)",
-            [auditId,row.id,event,JSON.stringify({source:"reminder_worker",deadline:row.due_at})]);
-          await recordNotifications(c,auditId,row.id,event);
-          await c.query("INSERT INTO app.outbox(id,booking_id,event) VALUES($1,$2,$3)",[uid(),row.id,event]);
+            [auditId, row.id, event, JSON.stringify({ source: "reminder_worker", deadline: row.due_at })]);
+          await recordNotifications(c, auditId, row.id, event);
+          await c.query("INSERT INTO app.outbox(id,booking_id,event) VALUES($1,$2,$3)", [uid(), row.id, event]);
           count++;
         }
       }

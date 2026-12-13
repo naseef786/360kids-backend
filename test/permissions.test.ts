@@ -74,10 +74,14 @@ test("explicit capabilities enforce finance separation, branch scope, assignment
     const preRoster = (await p.booking(actors.manager,bookingA)).snapshot.children;
     assert.equal(preRoster[0].firstName,"Participant 1");
     assert.equal(preRoster[0].age,12);
-    assert.equal(preRoster[0].id,undefined);
+    const parentChildId = (await p.booking(actors.parent,bookingA)).snapshot.children[0].id;
+    assert.match(preRoster[0].id,/^[a-f0-9-]{36}$/);
+    assert.notEqual(preRoster[0].id,parentChildId);
     assert.deepEqual((await p.booking(actors.finance,bookingA)).snapshot.children,[]);
     assert.equal((await p.booking(actors.parent,bookingA)).snapshot.children[0].firstName,"Synthetic");
-    assert.equal((await p.list("bookings",actors.manager,{page:1,pageSize:20})).items[0].snapshot.children[0].id,undefined);
+    assert.ok((await p.list("bookings",actors.manager,{page:1,pageSize:20})).items.every(
+      (row: { snapshot: { children: { id: string }[] } }) => row.snapshot.children.every(child => child.id !== parentChildId),
+    ));
     for (const name of ["admin","content","writer","unscoped","otherOwner"]) {
       assert.equal((await p.list("bookings",actors[name],{page:1,pageSize:1})).total,0,name);
       await assert.rejects(() => p.booking(actors[name],bookingA),denied);
@@ -172,7 +176,7 @@ test("explicit capabilities enforce finance separation, branch scope, assignment
     const confirmedRoster = (await p.booking(actors.manager,bookingA)).snapshot.children;
     assert.equal(confirmedRoster[0].firstName,"Synthetic");
     assert.equal(confirmedRoster[0].age,12);
-    assert.equal(confirmedRoster[0].id,undefined);
+    assert.equal(confirmedRoster[0].id,preRoster[0].id);
     assert.deepEqual((await p.booking(actors.finance,bookingA)).snapshot.children,[]);
     const audit = (await p.read("SELECT details FROM app.audit WHERE subject_id=$1 AND action='verify'",[bookingA]))[0];
     assert.equal(audit.details.capability,"payments.verify");

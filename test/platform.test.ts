@@ -211,6 +211,7 @@ test("PostgreSQL booking lifecycle, ownership, idempotency, allocation and suppr
               firstName: "Test",
               surname: "Only",
               birthDate: "2020-02-31",
+              area: "Synthetic Area",
             }),
           })
         ).status,

@@ -34,10 +34,10 @@ One account can have parent and partner roles. Provider suspension/staff revocat
 
 ## Mutations
 
-- `POST /children`, `PUT /children/:id`: preferred `firstName`, optional `surname`, exactly one of `ageYears` (0–17) or real `birthDate`. Age declarations retain uncertainty; no birthday is fabricated. Eligibility and declaration dates use the Dubai calendar; uncertain age boundaries require an exact date.
+- `POST /children`, `PUT /children/:id`: required `firstName`, `surname`, real `birthDate`, and `area`. Existing age-only records remain readable for compatibility but must be completed by their parent before an update. No birthday or location is fabricated. Eligibility dates use the Dubai calendar.
 - `PUT /saved/:id`: `{saved:boolean}`, idempotent account-scoped save/removal.
 - `POST /bookings`: `{sessionId,activityVersion,childIds,policyAccepted:true}`; 1–10 distinct own children. Require `Idempotency-Key` (8–128 chars). The authenticated Supabase user must have `email_confirmed_at`; otherwise the API returns 403 without creating a request. Phone/SMS verification is not required. Totals, age eligibility, policy snapshot and status belong to the server.
-- `POST /bookings/:id/actions`: `{action,version,...}` plus idempotency key. Actions: `accept`, `offer`, `accept-offer`, `decline`, `proof`, `verify`, `cancel`. Offers use total `amountFils`; cancellations require reason. Stale versions are 409. Payment submission/verification remain finance-gated.
+- `POST /bookings/:id/actions`: `{action,version,...}` plus idempotency key. Actions include `edit-request`, `accept`, `offer`, `accept-offer`, `decline`, `proof`, `verify`, `cancel`. A REQUESTED `edit-request` requires `{childIds,listingVersion,unitPriceFils,agreedPolicy,policyAccepted:true}` after the parent reviews the current listing total and terms. The transaction rejects stale listing price, version or policy with 409 and missing agreement with 422 before changing participants. Offers use total `amountFils`; cancellations require reason. Stale booking versions are 409. Payment submission/verification remain finance-gated.
 
 Deadline increment: `REQUESTED.response_due_at`, `OFFER_PENDING.offer.expiresAt`, `PAYMENT_DUE.payment_due_at`, and `PAYMENT_CHECKING.review_due_at` close at the timestamp (equality is closed). New revised-total offers hold their requested places when issued and expire no later than 24 hours or the session cutoff. Timely payment proof starts a fixed, cutoff-bounded review deadline. Expiry releases capacity and closes participants once; unresolved review creates an open payment exception without changing the payment's `submitted` state. The worker records one in-product/outbox reminder one hour before each active deadline only if its original window exceeded an hour; delivery adapters are still absent. `GET /admin/lists/payment-exceptions` is SQL-paginated and requires `payments.read`. This increment does not implement alternative-session/subset offers, payment matching, late-funds verification, or exception resolution.
 - `POST /providers`: application name/description. `POST /providers/:id/review`: Superadmin decision; rejection/suspension require reason.
@@ -61,6 +61,22 @@ Provider access management (approved owner only; writes require verified AAL2; g
 Public `POST /v1/contact` stores a contact enquiry independently of email delivery. Authorized `GET /v1/admin/contact-submissions` rows include `email_status`/`email_attempts` for the internal notice and `ack_status`/`ack_attempts`/`ack_accepted_at` for the optional thank-you receipt. `ack_status` is `null` for enquiries created before the acknowledgment queue existed. A `pending` receipt is not evidence that an email was sent; public auto-replies remain disabled by default.
 
 ## Readiness and verification
+
+### Audit correction — 13 December 2026
+
+Booking list/detail projections give providers booking-specific participant aliases in
+`snapshot.children[].id`, `children[].id`, `offer.childIds` and `offer.allocations`.
+These UUID-shaped selector values are not child-profile IDs and must not be reused
+for another booking. Provider `offer.childIds` must echo the aliases from that
+booking; raw child-profile IDs are rejected. Parents continue to use their own
+child IDs. Existing authorization and idempotency checks remain authoritative.
+Accepted subset rosters exclude inactive participants, including after confirmation.
+Offer-age projections use the proposed session date. Pending offers retain the
+original anonymous participant choices so a provider can revise the subset.
+
+The normal API entrypoint no longer mounts Socket.IO; the selected web transport
+is scoped foreground polling. Historical realtime-adapter tests exercise that
+adapter in isolation and do not imply that it is enabled at launch.
 
 `/health/live` checks the process. `/health/ready` checks private schema access and Auth configuration, not an actual sign-in. `/status` reports development and finance/messaging flags. Ordered/checksummed migrations 001–005 are applied to the configured development database with verified TLS; no production migration/deployment was performed.
 

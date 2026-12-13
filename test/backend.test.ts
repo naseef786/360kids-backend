@@ -396,6 +396,25 @@ test("organization scopes, dual roles, revocation and authenticated detail APIs"
         .total,
       3,
     );
+    const completeChildResponse = await fetch(`${base}/v1/children`, {
+      method: "POST",
+      headers: headers("parent"),
+      body: JSON.stringify({
+        firstName: "Synthetic",
+        surname: "Complete",
+        birthDate: "2020-01-01",
+        area: "Synthetic Area",
+      }),
+    });
+    assert.equal(completeChildResponse.status, 201);
+    const completeChild = (await completeChildResponse.json()) as { id: string };
+    const familyChildren = (await (
+      await fetch(`${base}/v1/children`, { headers: headers("parent") })
+    ).json()) as { items: Array<{ id: string; area: string | null }> };
+    assert.equal(
+      familyChildren.items.find((child) => child.id === completeChild.id)?.area,
+      "Synthetic Area",
+    );
     assert.equal(
       (
         await fetch(`${base}/v1/children`, {
@@ -405,6 +424,8 @@ test("organization scopes, dual roles, revocation and authenticated detail APIs"
             firstName: "Synthetic",
             ageYears: 6,
             birthDate: "2020-01-01",
+            surname: "Invalid",
+            area: "Synthetic Area",
           }),
         })
       ).status,
@@ -415,7 +436,12 @@ test("organization scopes, dual roles, revocation and authenticated detail APIs"
         await fetch(`${base}/v1/children/${ageOnly.id}`, {
           method: "PUT",
           headers: headers("other"),
-          body: JSON.stringify({ firstName: "Synthetic", ageYears: 6 }),
+          body: JSON.stringify({
+            firstName: "Synthetic",
+            surname: "Child",
+            birthDate: "2020-01-01",
+            area: "Synthetic Area",
+          }),
         })
       ).status,
       404,

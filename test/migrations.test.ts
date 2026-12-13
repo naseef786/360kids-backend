@@ -16,7 +16,8 @@ test("versioned migrations backfill legacy owners, rerun safely and detect edits
       ),
     );
     const owner = randomUUID(),
-      provider = randomUUID();
+      provider = randomUUID(),
+      legacyChild = randomUUID();
     await pg.query(
       "INSERT INTO app.profiles(id,email) VALUES($1,'legacy@example.invalid')",
       [owner],
@@ -24,6 +25,10 @@ test("versioned migrations backfill legacy owners, rerun safely and detect edits
     await pg.query(
       "INSERT INTO app.providers(id,owner_id,name) VALUES($1,$2,'Synthetic legacy provider')",
       [provider, owner],
+    );
+    await pg.query(
+      "INSERT INTO app.children(id,parent_id,first_name,surname,birth_date) VALUES($1,$2,'Synthetic','Legacy','2018-01-01')",
+      [legacyChild, owner],
     );
     const activity = randomUUID();
     await pg.query("INSERT INTO app.activities(id,provider_id,title,description,category,area,min_age,max_age,price_fils,policy) VALUES($1,$2,'Synthetic legacy activity','Synthetic','Arts','Dubai',1,17,10000,'Synthetic policy')",[activity,provider]);
@@ -43,6 +48,7 @@ test("versioned migrations backfill legacy owners, rerun safely and detect edits
       "009_contact_email_delivery.sql",
       "010_contact_acknowledgments.sql",
       "011_stripe_test_checkouts.sql",
+      "012_child_profile_completion.sql",
     ]);
     const membership = (
       await pg.query<{ role: string; active: boolean }>(
@@ -55,6 +61,13 @@ test("versioned migrations backfill legacy owners, rerun safely and detect edits
     assert.equal((await pg.query("SELECT * FROM app.provider_branch_roles")).rows.length,0);
     assert.equal((await pg.query("SELECT * FROM app.provider_branches WHERE provider_id=$1",[provider])).rows.length,1);
     assert.equal((await pg.query<{branch_id:string}>("SELECT branch_id FROM app.activities WHERE id=$1",[activity])).rows[0].branch_id,provider);
+    assert.deepEqual(
+      (await pg.query<{ area: string | null; birth_date: string }>(
+        "SELECT area,birth_date::text FROM app.children WHERE id=$1",
+        [legacyChild],
+      )).rows[0],
+      { area: null, birth_date: "2018-01-01" },
+    );
     assert.deepEqual(await migrate(db), []);
     await pg.query(
       "UPDATE app.schema_migrations SET checksum='changed' WHERE name='001_platform.sql'",

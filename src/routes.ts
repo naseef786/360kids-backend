@@ -26,15 +26,11 @@ const date = z
 const childProfile = z
   .object({
     firstName: text,
-    surname: text.optional(),
-    birthDate: date.optional(),
-    ageYears: z.number().int().min(0).max(17).optional(),
+    surname: text,
+    birthDate: date,
+    area: text,
   })
-  .strict()
-  .refine(
-    (body) => (body.birthDate !== undefined) !== (body.ageYears !== undefined),
-    "Provide either an age or a birth date.",
-  );
+  .strict();
 export type Authenticator = (
   token: string,
 ) => Promise<{ id: string; email: string; assuranceLevel?: "aal1" | "aal2"; emailVerified?: boolean }>;
@@ -324,6 +320,31 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     z.object({}).strict().parse(q.body);
     s.json(await checkout.reconcile(actor(s),uuid.parse(q.params.id)));
   });
+  r.post("/bookings/basket", async (q, s) => {
+    if (!s.locals.actor.emailVerified)
+      fail(403, "Verify your email before requesting a place.");
+    const item = z.object({
+      clientKey: z.string().trim().min(1).max(80),
+      sessionId: uuid,
+      activityVersion: z.number().int().positive(),
+      childIds: z
+        .array(uuid)
+        .min(1)
+        .max(10)
+        .refine((x) => new Set(x).size === x.length),
+      policyAccepted: z.literal(true),
+    });
+    const b = z
+      .object({
+        items: z
+          .array(item)
+          .min(1)
+          .max(10)
+          .refine((x) => new Set(x.map((i) => i.clientKey)).size === x.length),
+      })
+      .parse(q.body);
+    s.status(207).json(await p.basket(actor(s), key(q), b.items));
+  });
   r.post("/bookings", async (q, s) => {
     if (!s.locals.actor.emailVerified)
       fail(403, "Verify your email before requesting a place.");
@@ -346,6 +367,7 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
       .object({
         action: z.enum([
           "accept",
+          "edit-request",
           "offer",
           "accept-offer",
           "reject-offer",
@@ -355,9 +377,20 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
           "cancel",
         ]),
         version: z.number().int().positive(),
+        listingVersion: z.number().int().positive().optional(),
+        unitPriceFils: z.number().int().nonnegative().optional(),
+        agreedPolicy: z.string().max(10000).optional(),
+        policyAccepted: z.literal(true).optional(),
         reason: z.string().trim().min(1).max(2000).optional(),
         amountFils: z.number().int().positive().max(100000000).optional(),
         reference: z.string().trim().min(3).max(200).optional(),
+        sessionId: uuid.optional(),
+        childIds: z
+          .array(uuid)
+          .min(1)
+          .max(10)
+          .refine((x) => new Set(x).size === x.length)
+          .optional(),
       })
       .parse(q.body);
     s.json(await p.act(actor(s), key(q), uuid.parse(q.params.id), b));

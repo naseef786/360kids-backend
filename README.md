@@ -105,7 +105,7 @@ See `docs/IMPLEMENTATION_STATUS.md` for remaining work. Never commit contacts, c
 
 ## Dashboard notifications
 
-Socket.IO now serves authenticated live updates on the API port. Partners receive saved notifications for their booking requests and workspace changes, with unread counts, mark-read controls and reconnect refresh in the web app. Families and admins receive their scoped updates too. Run migration 003 before deployment. See `docs/REALTIME.md` for authorization, delivery behavior and persistent-service/reverse-proxy requirements. This does not enable WhatsApp or external push delivery.
+The API entrypoint does not mount Socket.IO, following D13. Web dashboards use scoped foreground polling for saved notifications, unread counts and mark-read controls. The realtime adapter and its isolated tests remain historical development code; `docs/REALTIME.md` is not evidence of an enabled launch transport. This does not enable WhatsApp or external push delivery.
 
 ## Base platform modules
 
