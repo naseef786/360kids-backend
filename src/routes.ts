@@ -6,6 +6,15 @@ import { paginationSchema } from "./pagination.js";
 import { dubaiDate } from "./eligibility.js";
 import { NotificationService } from "./notifications.js";
 import { StripeCheckout } from "./stripe-checkout.js";
+import {
+  alternativesForBooking,
+  getPreferences,
+  recommendActivities,
+  recordRecommendationEvent,
+  registerPushToken,
+  unregisterPushToken,
+  updatePreferences,
+} from "./recommendations.js";
 const uuid = z.string().uuid();
 const text = z.string().trim().min(1).max(200);
 const optionalFilter = z
@@ -104,6 +113,27 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     const {website:_website,...input}=body;
     s.status(201).json(await p.createContact(input,key));
   });
+  const guestEmail = z.string().trim().toLowerCase().pipe(z.email().max(254));
+  r.post("/guest-bookings", async (q, s) => {
+    const body = z.object({
+      contactName: z.string().trim().min(2).max(120),
+      contactEmail: guestEmail,
+      activityId: uuid,
+      sessionId: uuid,
+      activityVersion: z.number().int().positive(),
+      participants: z.array(z.object({ firstName: text, birthDate: date }).strict()).min(1).max(10)
+        .refine((items) => new Set(items.map((item) => `${item.firstName.toLowerCase()}\n${item.birthDate}`)).size === items.length,
+          "Enter each participant once."),
+      policyAccepted: z.literal(true),
+    }).strict().parse(q.body);
+    const key = z.string().min(16).max(128).parse(q.headers["idempotency-key"]);
+    s.status(201).json(await p.requestAsGuest(key, body));
+  });
+  r.post("/guest-bookings/track", async (q, s) => {
+    const input = z.object({ bookingId: z.string().trim().pipe(uuid), contactEmail: guestEmail })
+      .strict().parse(q.body);
+    s.json(await p.trackGuestBooking(input.bookingId, input.contactEmail));
+  });
   r.get("/activities", async (q, s) => {
     const filters = paginationSchema
       .extend({
@@ -120,6 +150,54 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     s.json(
       await p.list("activities", await catalogueActor(q.headers.authorization), filters, filters),
     );
+  });
+  r.get("/recommendations", async (q, s) => {
+    const parseAge = z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z.coerce.number().int().min(0).max(18).optional(),
+    );
+    const filters = z
+      .object({
+        category: optionalFilter,
+        area: optionalFilter,
+        ageMin: parseAge,
+        ageMax: parseAge,
+        excludeActivityId: z.preprocess(
+          (value) => (value === "" ? undefined : value),
+          uuid.optional(),
+        ),
+        limit: z.preprocess(
+          (value) => (value === "" ? undefined : value),
+          z.coerce.number().int().min(1).max(12).optional(),
+        ),
+      })
+      .strict()
+      .parse(q.query);
+    s.json(
+      await recommendActivities(
+        p.db,
+        filters,
+        await catalogueActor(q.headers.authorization),
+      ),
+    );
+  });
+  r.post("/recommendations/events", async (q, s) => {
+    const body = z
+      .object({
+        trigger: z.enum([
+          "empty_search",
+          "declined_booking",
+          "expired_booking",
+          "cancelled_by_provider",
+        ]),
+        eventType: z.enum(["impression", "click", "booking_created"]),
+        activityId: uuid.optional(),
+        position: z.number().int().min(0).max(50).optional(),
+        relaxedFilters: z.array(z.enum(["area", "category"])).max(2).optional(),
+      })
+      .strict()
+      .parse(q.body);
+    s.status(201).json(await recordRecommendationEvent(p.db, body));
   });
   r.get("/activities/:id", async (q, s) =>
     s.json(await p.activity(uuid.parse(q.params.id), await catalogueActor(q.headers.authorization))),
@@ -172,6 +250,38 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
   });
   const paging = (query: unknown) => paginationSchema.strict().parse(query);
   const notifications = new NotificationService(p.db);
+  r.get("/preferences", async (_q, s) =>
+    s.json(await getPreferences(p.db, actor(s))),
+  );
+  r.put("/preferences", async (q, s) => {
+    const body = z
+      .object({
+        preferredArea: z.string().trim().max(100).nullable().optional(),
+        preferredCategories: z.array(z.string().trim().min(1).max(60)).max(10).optional(),
+        emailRecommendationsOptIn: z.boolean().optional(),
+        pushRecommendationsOptIn: z.boolean().optional(),
+      })
+      .strict()
+      .parse(q.body);
+    s.json(await updatePreferences(p.db, actor(s), body));
+  });
+  r.post("/push-tokens", async (q, s) => {
+    const body = z
+      .object({
+        token: z.string().trim().min(10).max(256),
+        platform: z.enum(["ios", "android"]),
+      })
+      .strict()
+      .parse(q.body);
+    s.status(201).json(await registerPushToken(p.db, actor(s), body.token, body.platform));
+  });
+  r.delete("/push-tokens", async (q, s) => {
+    const body = z
+      .object({ token: z.string().trim().min(10).max(256) })
+      .strict()
+      .parse(q.body);
+    s.json(await unregisterPushToken(p.db, actor(s), body.token));
+  });
   r.get("/notifications", async(q,s) => s.json(await notifications.list(actor(s),paging(q.query))));
   r.post("/notifications/read", async(q,s) => {
     const body = z.union([
@@ -325,6 +435,25 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
   r.get("/bookings/:id", async (q, s) =>
     s.json(await p.booking(actor(s), uuid.parse(q.params.id))),
   );
+  r.get("/bookings/:id/alternatives", async (q, s) => {
+    const query = z
+      .object({
+        limit: z.preprocess(
+          (value) => (value === "" ? undefined : value),
+          z.coerce.number().int().min(1).max(12).optional(),
+        ),
+      })
+      .strict()
+      .parse(q.query);
+    s.json(
+      await alternativesForBooking(
+        p.db,
+        actor(s),
+        uuid.parse(q.params.id),
+        query.limit,
+      ),
+    );
+  });
   r.post("/bookings/:id/stripe-test/checkout", async(q,s) => {
     z.object({}).strict().parse(q.body);
     s.json(await checkout.start(actor(s),uuid.parse(q.params.id)));
@@ -444,8 +573,10 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
       ),
     );
   });
-  r.get("/providers/:id/branches", async (q,s) =>
-    s.json(await p.branches(actor(s),uuid.parse(q.params.id),paging(q.query))));
+  r.get("/providers/:id/branches", async (q,s) => {
+    const query = paginationSchema.extend({ eligible: z.enum(["listing"]).optional() }).strict().parse(q.query);
+    s.json(await p.branches(actor(s), uuid.parse(q.params.id), query, query.eligible === "listing"));
+  });
   r.post("/providers/:id/branches", async (q,s) => {
     const body = z.object({name:text}).strict().parse(q.body);
     s.status(201).json(await p.createBranch(actor(s),uuid.parse(q.params.id),body.name));
@@ -493,31 +624,52 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     );
   });
   r.post("/activities", async (q, s) => {
+    const rawKey = q.headers["idempotency-key"];
+    const key = typeof rawKey === "string" ? uuid.parse(rawKey) : undefined;
     const b = z
       .object({
         providerId: uuid,
         branchId: uuid.optional(),
-        title: text,
-        description: z.string().min(10).max(8000),
-        category: text,
-        area: text,
-        minAge: z.number().int().min(0).max(18),
-        maxAge: z.number().int().min(0).max(18),
-        priceFils: z.number().int().positive().max(10000000),
-        policy: z.string().min(10).max(8000),
+        title: z.string().trim().min(1, "Activity title is required.").max(200, "Activity title must be 200 characters or fewer."),
+        description: z.string().trim().min(10, "Description must be at least 10 characters.").max(8000, "Description must be 8,000 characters or fewer."),
+        category: z.string().trim().min(1, "Category is required.").max(200),
+        area: z.string().trim().min(1, "Area is required.").max(200),
+        minAge: z.number().int().min(0, "Minimum age must be 0 or higher.").max(18, "Minimum age must be 18 or lower."),
+        maxAge: z.number().int().min(0, "Maximum age must be 0 or higher.").max(18, "Maximum age must be 18 or lower."),
+        priceFils: z.number().int().positive("Price per child must be greater than AED 0.").max(10000000, "Price per child exceeds the maximum allowed."),
+        policy: z.string().trim().min(10, "Cancellation policy must be at least 10 characters.").max(8000, "Cancellation policy must be 8,000 characters or fewer."),
         published: z.boolean(),
-        startsAt: z.string().datetime(),
-        cutoffAt: z.string().datetime(),
-        capacity: z.number().int().min(1).max(10000),
+        startsAt: z.string().datetime({ message: "Session start time must be a valid date and time." }),
+        cutoffAt: z.string().datetime({ message: "Request cutoff must be a valid date and time." }),
+        capacity: z.number().int().min(1, "Places available must be at least 1.").max(10000, "Places available must be 10,000 or fewer."),
       })
-      .refine(
-        (b) =>
-          b.maxAge >= b.minAge &&
-          Date.parse(b.cutoffAt) < Date.parse(b.startsAt) &&
-          Date.parse(b.cutoffAt) > Date.now(),
-      )
+      .superRefine((val, ctx) => {
+        if (val.maxAge < val.minAge) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["maxAge"],
+            message: "Maximum age must be at least the minimum age.",
+          });
+        }
+        const cutoffMs = Date.parse(val.cutoffAt);
+        const startsMs = Date.parse(val.startsAt);
+        if (cutoffMs <= Date.now()) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["cutoffAt"],
+            message: "Request cutoff must be in the future.",
+          });
+        }
+        if (cutoffMs >= startsMs) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["cutoffAt"],
+            message: "Request cutoff must be earlier than the session start time.",
+          });
+        }
+      })
       .parse(q.body);
-    s.status(201).json(await p.createActivity(actor(s), b));
+    s.status(201).json(await p.createActivity(actor(s), b, key));
   });
   r.post("/bookings/:id/review", async (q, s) => {
     const b = z

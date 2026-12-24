@@ -79,6 +79,8 @@ The public `POST /v1/contact` accepts a bounded name, email, topic and message, 
 
 Authenticated: `GET /v1/me`; `GET/POST /v1/children`; `PUT /v1/children/:id`; `GET/POST /v1/bookings`; `GET /v1/bookings/:id`; `POST /v1/bookings/:id/actions`; `GET/POST /v1/providers`.
 
+`POST /v1/guest-bookings` creates an account-free request in the same booking queue used by signed-in families. `POST /v1/guest-bookings/track` returns its current status when the booking ID and contact email match. Apply migration 015 before deploying matched API, web and mobile clients.
+
 `POST /v1/bookings` fails closed unless Supabase Auth reports a confirmed email for the signed-in user. `GET /v1/me` exposes an `emailVerified` boolean for client guidance, never the verification timestamp. Phone/SMS verification is not required under the owner's latest direction.
 
 Owner/admin: `GET/POST /v1/providers/:id/members`. New staff members must already have an active application profile; no invitation email is sent. Non-approved provider review decisions require a reason.

@@ -29,6 +29,11 @@ test("migrations are repeatable, checksummed and keep browser roles outside the 
         [role],
       );
       assert.equal((result.rows[0] as { allowed: boolean }).allowed, false);
+      const guestContacts = await pg.query<{ allowed: boolean }>(
+        "SELECT has_table_privilege($1,'app.guest_bookings','SELECT') AS allowed",
+        [role],
+      );
+      assert.equal(guestContacts.rows[0].allowed, false);
     }
     await pg.query(
       "UPDATE app.schema_migrations SET checksum='synthetic-mismatch' WHERE name=$1",
@@ -44,7 +49,7 @@ test("migrations are repeatable, checksummed and keep browser roles outside the 
           "SELECT count(*)::int AS total FROM app.schema_migrations",
         )
       ).rows[0].total,
-      17,
+      19,
     );
   } finally {
     await pg.close();

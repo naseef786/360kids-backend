@@ -31,6 +31,7 @@ export function createApp(
   // The web BFF shares an upstream IP; keep this as a coarse flood guard.
   // Per-visitor distributed limits belong at the trusted web/edge boundary.
   app.use("/v1/contact",rateLimit({windowMs:60000,limit:60,standardHeaders:"draft-8",legacyHeaders:false}));
+  app.use("/v1/guest-bookings", rateLimit({windowMs:60000,limit:60,standardHeaders:"draft-8",legacyHeaders:false}));
   app.use(express.json({ limit: "32kb" }));
   // Liveness only: this does not assert database or integration readiness.
   app.get("/health/live", (_req, res) =>
@@ -111,9 +112,15 @@ export function createApp(
     _next,
   ) => {
     if (error instanceof ZodError) {
+      const fields: Record<string, string> = {};
+      for (const issue of error.issues) {
+        const key = issue.path.join(".") || "_root";
+        if (!fields[key]) fields[key] = issue.message;
+      }
       res.status(422).json({
         code: "VALIDATION_ERROR",
         message: error.issues.map((x) => x.message).join(" "),
+        fields,
       });
       return;
     }

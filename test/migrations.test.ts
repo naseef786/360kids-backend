@@ -51,6 +51,8 @@ test("versioned migrations backfill legacy owners, rerun safely and detect edits
       "012_child_profile_completion.sql",
       "013_exceptions_and_reviews.sql",
       "014_ledger_settlement_subscriptions.sql",
+      "015_guest_bookings.sql",
+      "016_recommendations_and_preferences.sql",
     ]);
     const membership = (
       await pg.query<{ role: string; active: boolean }>(
