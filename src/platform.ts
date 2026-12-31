@@ -334,7 +334,8 @@ export class Platform {
       "subscription-plans":
         "SELECT * FROM app.subscription_plans ORDER BY code,created_at DESC",
       "subscription-invoices":
-        `SELECT i.*,p.name AS provider_name,pl.code AS plan_code,pl.name AS plan_name
+        `SELECT i.*,p.name AS provider_name,pl.code AS plan_code,pl.name AS plan_name,
+                pl.version AS plan_version,pl.annual_price_fils,pl.tax_bps,pl.promotion_slots
          FROM app.subscription_invoices i JOIN app.providers p ON p.id=i.provider_id JOIN app.subscription_plans pl ON pl.id=i.plan_id
          ORDER BY CASE WHEN i.status='pending' THEN 0 ELSE 1 END,i.due_at,i.id`,
       corrections:
@@ -1452,31 +1453,126 @@ export class Platform {
           AND m.user_id=$3 AND m.role='owner' AND m.active)
       ORDER BY p.email,x.user_id`, [providerId, bookingId, a.id], paging);
   }
-  async apply(a: Actor, b: { name: string; description: string }) {
-    return transaction(this.db, async (c) => {
+  async apply(
+    a: Actor,
+    b: {
+      name: string;
+      description: string;
+      legalName?: string;
+      tradeLicenseNumber?: string;
+      businessEmail?: string;
+      businessPhone?: string;
+      websiteUrl?: string;
+      area?: string;
+      address?: string;
+      contactName?: string;
+      categories?: string[];
+      selectedPlanId?: string;
+      selectedPlanVersion?: number;
+      termsAccepted?: boolean;
+      requirePlanIfPublished?: boolean;
+    },
+    idempotencyKey?: string,
+  ) {
+    const execute = async (c: Connection) => {
+      const publishedPlans = (
+        await c.query(
+          `SELECT id,code,name,version,annual_price_fils,tax_bps,promotion_slots
+           FROM app.subscription_plans
+           WHERE published=true
+             AND annual_price_fils IS NOT NULL
+             AND tax_bps IS NOT NULL
+             AND promotion_slots IS NOT NULL
+           ORDER BY annual_price_fils ASC, code ASC`,
+        )
+      ).rows;
+      let selectedPlanId: string | null = null;
+      let selectedPlanSnapshot: Record<string, unknown> | null = null;
+      if (b.selectedPlanId) {
+        const plan = publishedPlans.find((row) => row.id === b.selectedPlanId);
+        if (!plan) {
+          fail(409, "The selected package is no longer published. Please choose a current package.");
+        }
+        if (b.selectedPlanVersion !== undefined && Number(plan.version) !== b.selectedPlanVersion) {
+          fail(409, "The selected package was updated since you opened this form. Please refresh and review the latest price and terms.");
+        }
+        const annualPriceFils = Number(plan.annual_price_fils);
+        const taxBps = Number(plan.tax_bps);
+        const taxFils = Math.round((annualPriceFils * taxBps) / 10000);
+        selectedPlanId = plan.id;
+        selectedPlanSnapshot = {
+          id: plan.id,
+          code: plan.code,
+          name: plan.name,
+          version: Number(plan.version),
+          annualPriceFils,
+          taxBps,
+          taxFils,
+          totalFils: annualPriceFils + taxFils,
+          promotionSlots: Number(plan.promotion_slots),
+          termMonths: 12,
+          capturedAt: new Date().toISOString(),
+        };
+      } else if (b.requirePlanIfPublished && publishedPlans.length > 0) {
+        fail(422, "Select one of the published partner packages before submitting your application.");
+      }
       const id = uid();
       await c.query(
-        "INSERT INTO app.providers(id,owner_id,name,description) VALUES($1,$2,$3,$4)",
-        [id, a.id, b.name, b.description],
+        `INSERT INTO app.providers(
+           id,owner_id,name,description,
+           legal_name,trade_license_number,business_email,business_phone,
+           website_url,area,address,contact_name,categories,
+           selected_plan_id,selected_plan_snapshot,terms_accepted_at
+         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+        [
+          id,
+          a.id,
+          b.name,
+          b.description,
+          b.legalName ?? null,
+          b.tradeLicenseNumber ?? null,
+          b.businessEmail ?? null,
+          b.businessPhone ?? null,
+          b.websiteUrl ?? null,
+          b.area ?? null,
+          b.address ?? null,
+          b.contactName ?? null,
+          b.categories ?? [],
+          selectedPlanId,
+          selectedPlanSnapshot ? JSON.stringify(selectedPlanSnapshot) : null,
+          b.termsAccepted ? new Date() : null,
+        ],
       );
-      await this.audit(c, a, id, "provider.applied");
+      await this.audit(c, a, id, "provider.applied", {
+        selectedPlanCode: selectedPlanSnapshot?.code ?? null,
+        selectedPlanVersion: selectedPlanSnapshot?.version ?? null,
+        selectedPlanTotalFils: selectedPlanSnapshot?.totalFils ?? null,
+      });
       await c.query(
         "INSERT INTO app.provider_memberships(provider_id,user_id,role) VALUES($1,$2,'owner')",
         [id, a.id],
       );
       await c.query("INSERT INTO app.provider_branches(id,provider_id,name) VALUES($1,$1,'Default branch')", [id]);
-      return { id };
-    });
+      return { id, selectedPlanSnapshot };
+    };
+    if (!idempotencyKey) return transaction(this.db, execute);
+    const { requirePlanIfPublished: _ignore, ...fingerprintPayload } = b;
+    void _ignore;
+    return this.command(a, idempotencyKey, { op: "provider.apply", ...fingerprintPayload }, execute);
   }
   async approve(a: Actor, id: string, status: string, reason?: string) {
     this.admin(a);
-    if (status !== "approved" && !reason?.trim())
+    const trimmedReason = reason?.trim() || null;
+    if (status !== "approved" && !trimmedReason)
       fail(422, "A review reason is required.");
     return transaction(this.db, async (c) => {
       const p = (
         await c.query(
-          "UPDATE app.providers SET status=$2 WHERE id=$1 RETURNING id",
-          [id, status],
+          `UPDATE app.providers
+           SET status=$2, review_reason=$3, reviewed_at=now(), reviewed_by=$4
+           WHERE id=$1
+           RETURNING id, status, review_reason`,
+          [id, status, trimmedReason, a.id],
         )
       ).rows[0];
       if (!p) fail(404, "Provider not found.");
@@ -1485,7 +1581,7 @@ export class Platform {
           "UPDATE app.profiles SET role='provider' WHERE id=(SELECT owner_id FROM app.providers WHERE id=$1) AND role='parent'",
           [id],
         );
-      await this.audit(c, a, id, "provider." + status, { reason });
+      await this.audit(c, a, id, "provider." + status, { reason: trimmedReason });
       return p;
     });
   }
@@ -1662,7 +1758,8 @@ export class Platform {
     return transaction(this.db, async (c) => {
       const booking = (
         await c.query(
-          `SELECT b.id,b.parent_id,b.state,s.activity_id
+          `SELECT b.id,b.parent_id,b.state,s.activity_id,s.starts_at,
+                  EXISTS(SELECT 1 FROM app.refunds r WHERE r.booking_id=b.id) AS has_refund
            FROM app.bookings b JOIN app.sessions s ON s.id=b.session_id
            WHERE b.id=$1`,
           [bookingId],
@@ -1672,6 +1769,10 @@ export class Platform {
         fail(404, "Booking not found.");
       if (booking.state !== "CONFIRMED")
         fail(409, "Only confirmed bookings can be reviewed.");
+      if (booking.has_refund)
+        fail(409, "Refunded bookings cannot be reviewed.");
+      if (new Date(booking.starts_at).getTime() > Date.now())
+        fail(409, "Reviews open after the session has taken place.");
       const id = uid();
       await c.query(
         `INSERT INTO app.reviews(id,booking_id,activity_id,parent_id,rating,comment)

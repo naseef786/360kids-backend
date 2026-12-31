@@ -32,6 +32,15 @@ export function vettedPaymentLink(rawUrl: string, allowedHosts: string[]): strin
   return parsed.toString();
 }
 
+export function configuredCompanyHolidays(env: NodeJS.ProcessEnv = process.env): string[] {
+  const raw = env.COMPANY_HOLIDAYS?.trim();
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s));
+}
+
 export function thirdBusinessDay1700Dubai(
   issuedAt: Date = new Date(),
   holidays: string[] = [],
@@ -185,6 +194,39 @@ export class FinanceService {
     });
   }
 
+  async listPublishedPlans() {
+    const conn = await this.db.connect();
+    try {
+      const rows = (
+        await conn.query(
+          `SELECT id, code, name, version, annual_price_fils, tax_bps, promotion_slots, published, created_at
+           FROM app.subscription_plans
+           WHERE published=true
+             AND annual_price_fils IS NOT NULL
+             AND tax_bps IS NOT NULL
+             AND promotion_slots IS NOT NULL
+           ORDER BY annual_price_fils ASC, code ASC`,
+        )
+      ).rows;
+      return rows.map((row) => {
+        const annualPriceFils = Number(row.annual_price_fils);
+        const taxBps = Number(row.tax_bps);
+        const taxFils = Math.round((annualPriceFils * taxBps) / 10000);
+        return {
+          ...row,
+          annual_price_fils: annualPriceFils,
+          tax_bps: taxBps,
+          tax_fils: taxFils,
+          total_fils: annualPriceFils + taxFils,
+          promotion_slots: Number(row.promotion_slots),
+          term_months: 12,
+        };
+      });
+    } finally {
+      conn.release();
+    }
+  }
+
   async upsertSubscriptionPlan(
     a: Actor,
     b: {
@@ -262,7 +304,7 @@ export class FinanceService {
       }
       const amountFils =
         plan.annual_price_fils + Math.round((plan.annual_price_fils * plan.tax_bps) / 10000);
-      const dueAt = thirdBusinessDay1700Dubai(new Date());
+      const dueAt = thirdBusinessDay1700Dubai(new Date(), configuredCompanyHolidays());
       const id = uid();
       await c.query(
         `INSERT INTO app.subscription_invoices(id,provider_id,plan_id,amount_fils,due_at,status)

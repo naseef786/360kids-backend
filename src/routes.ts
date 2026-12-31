@@ -100,6 +100,9 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
   };
   const slug = z.enum(["about","contact","faq","terms","privacy","collections","theme"]);
   r.get("/content/:slug", async(q,s) => s.json(await p.content(slug.parse(q.params.slug))));
+  r.get("/subscription-plans", async (_q, s) =>
+    s.json({ items: await finance.listPublishedPlans() }),
+  );
   r.post("/contact", async(q,s) => {
     const body=z.object({
       name:z.string().trim().min(2).max(120),
@@ -599,19 +602,48 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
   });
   r.get("/providers/:id/bookings/:bookingId/assignments", async (q,s) =>
     s.json(await p.bookingAssignments(actor(s),uuid.parse(q.params.id),uuid.parse(q.params.bookingId),paging(q.query))));
-  r.post("/providers", async (q, s) =>
+  r.post("/providers", async (q, s) => {
+    const rawKey = q.headers["idempotency-key"];
+    const idemKey = typeof rawKey === "string" ? z.string().min(16).max(128).parse(rawKey) : undefined;
+    const websiteSchema = z
+      .string()
+      .trim()
+      .max(300)
+      .refine((value) => {
+        try {
+          const parsed = new URL(value);
+          return parsed.protocol === "https:" || parsed.protocol === "http:";
+        } catch {
+          return false;
+        }
+      }, "Website must be a valid http:// or https:// URL.");
+    const b = z
+      .object({
+        name: text,
+        description: z.string().trim().min(10).max(4000),
+        legalName: text.optional(),
+        tradeLicenseNumber: z.string().trim().min(2).max(100).optional(),
+        businessEmail: z.string().trim().toLowerCase().pipe(z.email().max(254)).optional(),
+        businessPhone: z.string().trim().min(6).max(40).optional(),
+        websiteUrl: websiteSchema.optional(),
+        area: z.string().trim().min(2).max(120).optional(),
+        address: z.string().trim().min(5).max(400).optional(),
+        contactName: z.string().trim().min(2).max(120).optional(),
+        categories: z.array(z.string().trim().min(1).max(60)).max(10).optional(),
+        selectedPlanId: uuid.optional(),
+        selectedPlanVersion: z.number().int().positive().optional(),
+        termsAccepted: z.boolean().optional(),
+      })
+      .strict()
+      .parse(q.body);
     s.status(201).json(
       await p.apply(
         actor(s),
-        z
-          .object({
-            name: text,
-            description: z.string().trim().min(10).max(4000),
-          })
-          .parse(q.body),
+        { ...b, requirePlanIfPublished: true },
+        idemKey,
       ),
-    ),
-  );
+    );
+  });
   r.post("/providers/:id/review", async (q, s) => {
     const b = z
       .object({
@@ -806,6 +838,8 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
     s.json(await p.list(resource, actor(s), paging(q.query)));
   });
   r.post("/admin/contacts/import", async (q, s) => {
+    if (process.env.WHATSAPP_CAMPAIGNS_ENABLED !== "true")
+      fail(403, "Bulk contact import is disabled for Phase 1.");
     const b = z
       .object({
         rows: z.array(z.object({ phone: text, name: text })).max(1000),
@@ -815,10 +849,14 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
       .parse(q.body);
     s.json(await p.importContacts(actor(s), b.rows, b.source, b.commit));
   });
-  r.post("/admin/contacts/:id/suppress", async (q, s) =>
-    s.json(await p.suppress(actor(s), uuid.parse(q.params.id))),
-  );
-  r.post("/admin/campaigns", async (q, s) =>
+  r.post("/admin/contacts/:id/suppress", async (q, s) => {
+    if (process.env.WHATSAPP_CAMPAIGNS_ENABLED !== "true")
+      fail(403, "Contact suppression is disabled for Phase 1.");
+    s.json(await p.suppress(actor(s), uuid.parse(q.params.id)));
+  });
+  r.post("/admin/campaigns", async (q, s) => {
+    if (process.env.WHATSAPP_CAMPAIGNS_ENABLED !== "true")
+      fail(403, "WhatsApp campaigns are disabled for Phase 1.");
     s.status(201).json(
       await p.campaign(
         actor(s),
@@ -830,7 +868,7 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
           })
           .parse(q.body),
       ),
-    ),
-  );
+    );
+  });
   return r;
 }

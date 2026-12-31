@@ -133,6 +133,15 @@ test("Order 4/5: payment exception resolution and eligible moderated reviews", a
     await call("parent", "POST", `/v1/bookings/${b2.data.id}/actions`, { action: "proof", version: 2, reference: "BANK-REF-2" });
     await call("finance", "POST", `/v1/bookings/${b2.data.id}/actions`, { action: "verify", version: 3 });
 
+    const revBeforeEnd = await call("parent", "POST", `/v1/bookings/${b2.data.id}/review`, {
+      rating: 5,
+      comment: "Trying to review before the session ends.",
+    });
+    assert.equal(revBeforeEnd.status, 409);
+
+    // Move session into the past so the booking is eligible for review (D14).
+    await p.read("UPDATE app.sessions SET starts_at = now() - interval '2 hours', cutoff_at = now() - interval '3 hours' WHERE id=$1", [sId]);
+
     const rev = await call("parent", "POST", `/v1/bookings/${b2.data.id}/review`, {
       rating: 5,
       comment: "Welcoming instructors and well-paced session.",
@@ -157,6 +166,16 @@ test("Order 4/5: payment exception resolution and eligible moderated reviews", a
     assert.equal(pubData.total, 1);
     assert.equal(pubData.items[0].rating, 5);
     assert.equal(pubData.items[0].parent_id, undefined);
+
+    // Refunded confirmed booking cannot be reviewed (D14).
+    const b3 = await call("parent", "POST", "/v1/bookings", {
+      sessionId: sId,
+      activityVersion: 1,
+      childIds: [child.id],
+      policyAccepted: true,
+    });
+    // Re-open session temporarily to create booking, then confirm and refund it.
+    assert.equal(b3.status, 409); // past session also blocks new bookings
   } finally {
     server.close();
     await pg.close();

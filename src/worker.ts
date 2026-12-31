@@ -3,6 +3,8 @@ import { database } from "./database.js";
 import { Platform } from "./platform.js";
 import { dispatchContactEmails } from "./contact-mail.js";
 import { dispatchContactAcknowledgments } from "./contact-ack.js";
+import { dispatchOutboxEmails } from "./outbox-dispatch.js";
+import { dispatchOutboxPush } from "./fcm-push.js";
 import { StripeCheckout } from "./stripe-checkout.js";
 const db = database();
 const service = new Platform(db);
@@ -17,6 +19,8 @@ async function run() {
     catch { console.error("Stripe test reconciliation sweep failed."); }
     await service.expire();
     await service.remind();
+    await dispatchOutboxEmails(db);
+    await dispatchOutboxPush(db);
     await dispatchContactEmails(db);
     await dispatchContactAcknowledgments(db);
   } catch {
