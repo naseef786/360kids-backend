@@ -22,6 +22,11 @@ type BookingSummary = {
 };
 
 const EVENT_COPY: Record<string, { subject: string; headline: string; body: string }> = {
+  "request.submitted": {
+    subject: "Booking request received — 360 Kids Activity",
+    headline: "Your request has been received",
+    body: "No place is reserved yet. The provider will check availability and respond before the deadline.",
+  },
   REQUESTED: {
     subject: "Booking request received — 360 Kids Activity",
     headline: "Your request has been received",
@@ -118,7 +123,13 @@ export function buildOutboxEmail(row: OutboxRow, booking: BookingSummary, to: st
           : booking.state === "PAYMENT_CHECKING"
             ? booking.review_due_at
             : null;
-  const deadlineLine = deadline ? `Current deadline (UTC): ${deadline}` : "No action deadline currently active.";
+  const deadlineLine = deadline
+    ? `Current deadline (Dubai time): ${new Intl.DateTimeFormat("en-AE", {
+        dateStyle: "medium",
+        timeStyle: "short",
+        timeZone: "Asia/Dubai",
+      }).format(new Date(deadline))}`
+    : "No action deadline currently active.";
   const text = [
     copy.headline,
     copy.body,

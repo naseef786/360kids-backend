@@ -26,6 +26,7 @@ export interface PushPayload {
 }
 
 const PUSH_COPY: Record<string, { title: string; body: string }> = {
+  "request.submitted": { title: "Request received", body: "No place is reserved yet. Open to track status." },
   REQUESTED: { title: "Request received", body: "No place is reserved yet. Open to track status." },
   OFFER_PENDING: { title: "Revised offer received", body: "Review and respond before the offer expires." },
   PAYMENT_DUE: { title: "Place held — payment due", body: "Complete payment before the deadline to confirm." },

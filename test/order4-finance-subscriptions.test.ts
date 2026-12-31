@@ -178,6 +178,18 @@ test("Order 4 HTTP: provider terms, weekly settlement batch, and annual subscrip
     });
     assert.equal(inv1.status, 201);
     assert.equal(inv1.data.amountFils, 126000);
+    assert.equal(inv1.data.planSnapshot.annualPriceFils, 120000);
+    assert.equal(inv1.data.planSnapshot.version, plan.data.version);
+
+    // aal1 finance caller cannot issue invoices (step-up required)
+    const prevAal = actors.finance.assuranceLevel;
+    actors.finance.assuranceLevel = "aal1";
+    const noStepUp = await call("finance", "POST", "/v1/admin/subscription-invoices", {
+      providerId: provider.id,
+      planId: plan.data.id,
+    });
+    actors.finance.assuranceLevel = prevAal;
+    assert.equal(noStepUp.status, 403);
 
     const paid1 = await call("finance", "POST", `/v1/admin/subscription-invoices/${inv1.data.id}/verify`, {
       reference: "SUB-PAY-1",

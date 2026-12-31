@@ -80,6 +80,9 @@ test("outbox email & FCM push dispatchers are fail-closed, PII-safe, and deactiv
     assert.equal(dispatched, 1);
     assert.equal(sentEmails.length, 1);
     assert.equal(sentEmails[0].to, "parent-real@example.com");
+    assert.match(sentEmails[0].text, /No place is reserved yet/);
+    assert.match(sentEmails[0].text, /Dubai time/);
+    assert.doesNotMatch(sentEmails[0].text, /Current deadline \(UTC\)/);
     assert.doesNotMatch(sentEmails[0].text, /SecretChildFirst|SecretSurname|2020-05-05/);
     assert.doesNotMatch(sentEmails[0].html ?? "", /SecretChildFirst|SecretSurname|2020-05-05/);
     const afterEmail = await p.read("SELECT status, sent_at FROM app.outbox WHERE booking_id=$1", [booking.id]);

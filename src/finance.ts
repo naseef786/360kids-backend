@@ -285,6 +285,7 @@ export class FinanceService {
   async issueSubscriptionInvoice(a: Actor, providerId: string, planId: string) {
     return transaction(this.db, async (c) => {
       await requireCapability(c, a.id, "payments.verify");
+      requireStepUp(a);
       const provider = (
         await c.query("SELECT id,status FROM app.providers WHERE id=$1", [providerId])
       ).rows[0];
@@ -302,22 +303,47 @@ export class FinanceService {
       ) {
         fail(409, "Subscription plan must be published with price, tax, and slot configuration.");
       }
-      const amountFils =
-        plan.annual_price_fils + Math.round((plan.annual_price_fils * plan.tax_bps) / 10000);
+      const annualPriceFils = Number(plan.annual_price_fils);
+      const taxBps = Number(plan.tax_bps);
+      const taxFils = Math.round((annualPriceFils * taxBps) / 10000);
+      const amountFils = annualPriceFils + taxFils;
+      const planSnapshot = {
+        id: plan.id,
+        code: plan.code,
+        name: plan.name,
+        version: Number(plan.version),
+        annualPriceFils,
+        taxBps,
+        taxFils,
+        totalFils: amountFils,
+        promotionSlots: Number(plan.promotion_slots),
+        termMonths: 12,
+        capturedAt: new Date().toISOString(),
+      };
       const dueAt = thirdBusinessDay1700Dubai(new Date(), configuredCompanyHolidays());
       const id = uid();
       await c.query(
-        `INSERT INTO app.subscription_invoices(id,provider_id,plan_id,amount_fils,due_at,status)
-         VALUES($1,$2,$3,$4,$5,'pending')`,
-        [id, providerId, planId, amountFils, dueAt],
+        `INSERT INTO app.subscription_invoices(id,provider_id,plan_id,amount_fils,due_at,status,plan_snapshot)
+         VALUES($1,$2,$3,$4,$5,'pending',$6)`,
+        [id, providerId, planId, amountFils, dueAt, JSON.stringify(planSnapshot)],
       );
       await this.audit(c, a, id, "subscription_invoice.issued", {
         providerId,
         planId,
+        planVersion: planSnapshot.version,
         amountFils,
         dueAt: dueAt.toISOString(),
+        capability: "payments.verify",
       });
-      return { id, providerId, planId, amountFils, dueAt: dueAt.toISOString(), status: "pending" };
+      return {
+        id,
+        providerId,
+        planId,
+        amountFils,
+        planSnapshot,
+        dueAt: dueAt.toISOString(),
+        status: "pending",
+      };
     });
   }
 

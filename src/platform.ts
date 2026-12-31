@@ -1759,7 +1759,7 @@ export class Platform {
       const booking = (
         await c.query(
           `SELECT b.id,b.parent_id,b.state,s.activity_id,s.starts_at,
-                  EXISTS(SELECT 1 FROM app.refunds r WHERE r.booking_id=b.id) AS has_refund
+                  EXISTS(SELECT 1 FROM app.refunds r WHERE r.booking_id=b.id AND r.amount_fils>=b.amount_fils) AS has_full_refund
            FROM app.bookings b JOIN app.sessions s ON s.id=b.session_id
            WHERE b.id=$1`,
           [bookingId],
@@ -1769,8 +1769,8 @@ export class Platform {
         fail(404, "Booking not found.");
       if (booking.state !== "CONFIRMED")
         fail(409, "Only confirmed bookings can be reviewed.");
-      if (booking.has_refund)
-        fail(409, "Refunded bookings cannot be reviewed.");
+      if (booking.has_full_refund)
+        fail(409, "Fully refunded bookings cannot be reviewed.");
       if (new Date(booking.starts_at).getTime() > Date.now())
         fail(409, "Reviews open after the session has taken place.");
       const id = uid();
