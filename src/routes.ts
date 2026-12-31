@@ -251,6 +251,9 @@ export function routes(p: Platform, auth: Authenticator = authenticate, checkout
   r.get("/me", (_q, s) => {
     s.json(s.locals.actor);
   });
+  r.post("/me/deletion-request", async (_q, s) => {
+    s.status(202).json(await p.requestDeletion(actor(s)));
+  });
   const paging = (query: unknown) => paginationSchema.strict().parse(query);
   const notifications = new NotificationService(p.db);
   r.get("/preferences", async (_q, s) =>

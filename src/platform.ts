@@ -92,6 +92,34 @@ export class Platform {
       return { id };
     });
   }
+  async requestDeletion(a: Actor) {
+    return transaction(this.db, async (c) => {
+      const existing = (
+        await c.query(
+          `SELECT id, status FROM app.support
+           WHERE owner_id=$1 AND topic='Account deletion request' AND status IN ('open','in_progress')
+           ORDER BY created_at DESC LIMIT 1`,
+          [a.id],
+        )
+      ).rows[0];
+      if (existing) {
+        return { id: existing.id as string, status: "already_pending" as const };
+      }
+      const id = uid();
+      await c.query(
+        "INSERT INTO app.support(id,owner_id,topic,message) VALUES($1,$2,$3,$4)",
+        [
+          id,
+          a.id,
+          "Account deletion request",
+          "User requested permanent deletion of account and personal profile data, subject to applicable legal/finance retention rules.",
+        ],
+      );
+      await this.audit(c, a, id, "support.created", { kind: "account_deletion" });
+      await this.audit(c, a, a.id, "account.deletion_requested", { supportId: id });
+      return { id, status: "requested" as const };
+    });
+  }
   async createContact(input: { name: string; email: string; topic: string; message: string }, key: string) {
     const bodyHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
     return transaction(this.db, async c => {
